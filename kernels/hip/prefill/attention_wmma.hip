@@ -135,12 +135,14 @@ __device__ __forceinline__ void stage_kv_tile(
 // operations and one cross-lane step instead of a four-step butterfly, and the
 // running maximum and sum are scalars.
 template <uint32_t DType, int HD, bool Dense, bool Partial = false,
-          bool MaxOnly = false, int GroupsOfFour = 1>
+          bool MaxOnly = false, int GroupsOfFour = 1, bool Sparse = false>
 __launch_bounds__(kWmmaThreads, 2)
 __global__ void attention_prefill_paged_wmma_kernel(
     float * out, const float * q, const void * k_pool, const void * v_pool,
     const int32_t * block_table, int block_size, int heads, int kv_dim,
-    int rows, int position, float scale, float * range_max, int splits) {
+    int rows, int position, float scale, float * range_max, int splits,
+    const int32_t * selected = nullptr, int selected_stride = 0,
+    const int32_t * selected_counts = nullptr) {
     constexpr int kOutFrags = HD / 16;
     const int tid = threadIdx.x;
     const int wave = tid >> 5;
@@ -216,7 +218,19 @@ __global__ void attention_prefill_paged_wmma_kernel(
             row_max = range_max[row_head];
         }
     }
-    for (int k0 = key_begin; k0 < key_end; k0 += keys) {
+    // Sparse lists contain sorted unique 16-token logical tiles, shared by
+    // four query heads and one 16-row query tile. The caller includes tile 0
+    // and all required local tiles; no all-masked first tile is allowed.
+    int iterations = (key_end - key_begin + keys - 1) / keys;
+    int64_t list = 0;
+    if constexpr (Sparse) {
+        static_assert(!Partial && !MaxOnly);
+        list = int64_t(blockIdx.y) * gridDim.x + blockIdx.x;
+        iterations = selected_counts[list];
+    }
+    for (int i = 0; i < iterations; ++i) {
+        const int k0 = Sparse ? selected[list * selected_stride + i] * keys
+                              : key_begin + i * keys;
         const int valid = min(keys, key_end - k0);
         stage_kv_tile<DType, HD, MaxOnly>(kh, vh, k_pool, v_pool, block_table, block_size,
                                  kv_dim, kvh, k0, valid);
@@ -549,6 +563,49 @@ hipError_t launch_attention_prefill_paged_split(float * out, const float * q,
         default:
             return hipErrorInvalidValue;
     }
+}
+
+// Experimental entry point: only prevalidated tile lists, FP16 paged KV,
+// head dimension 256, four or eight query heads per KV head. No runtime
+// dispatch uses this path yet.
+template <int GroupsOfFour>
+static hipError_t launch_sparse_wmma(
+    float *out, const float *q, const void *k_pool, const void *v_pool,
+    const int32_t *block_table, int block_size, int heads, int kv_dim,
+    int rows, int position, float scale, const int32_t *selected,
+    int stride, const int32_t *counts, hipStream_t stream) {
+    constexpr int HD = 256;
+    constexpr size_t shared = ((kWmmaHeads * kWmmaQTile + 2 * kWmmaKTile) * HD +
+                               kWmmaHeads * kWmmaQTile * kWmmaKTile) * sizeof(__half);
+    const dim3 grid(heads / kWmmaHeads, (rows + kWmmaQTile - 1) / kWmmaQTile);
+    const hipError_t attribute = hipFuncSetAttribute(
+        reinterpret_cast<const void *>(&attention_prefill_paged_wmma_kernel<
+            YUUKA_DTYPE_F16, HD, false, false, false, GroupsOfFour, true>),
+        hipFuncAttributeMaxDynamicSharedMemorySize, shared);
+    if (attribute != hipSuccess) return attribute;
+    attention_prefill_paged_wmma_kernel<YUUKA_DTYPE_F16, HD, false, false,
+                                        false, GroupsOfFour, true>
+        <<<grid, kWmmaThreads, shared, stream>>>(
+            out, q, k_pool, v_pool, block_table, block_size, heads, kv_dim,
+            rows, position, scale, nullptr, 1, selected, stride, counts);
+    return hipGetLastError();
+}
+
+hipError_t launch_attention_prefill_sparse_wmma_f32(
+    float *out, const float *q, const void *k_pool, const void *v_pool,
+    const int32_t *block_table, int block_size, int kv_heads, int heads,
+    int rows, int position, float scale, const int32_t *selected, int stride,
+    const int32_t *counts, hipStream_t stream) {
+    if (!out || !q || !k_pool || !v_pool || !block_table || !selected ||
+        !counts || stride <= 0 || rows <= 0 || position < 0 ||
+        block_size <= 0 || kv_heads <= 0) return hipErrorInvalidValue;
+    if (heads == kv_heads * 4)
+        return launch_sparse_wmma<1>(out,q,k_pool,v_pool,block_table,block_size,
+            heads,kv_heads*256,rows,position,scale,selected,stride,counts,stream);
+    if (heads == kv_heads * 8)
+        return launch_sparse_wmma<2>(out,q,k_pool,v_pool,block_table,block_size,
+            heads,kv_heads*256,rows,position,scale,selected,stride,counts,stream);
+    return hipErrorInvalidValue;
 }
 
 size_t attention_wmma_shared_bytes(int head_dim) {

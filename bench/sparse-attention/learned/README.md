@@ -172,3 +172,96 @@ AI Max+ 395, dimension 256, 2 tables, 64 buckets, 16 probes, pool 32:
 respectively. This is synthetic index timing, not a model speed benchmark.
 The scalar CPU path has high per-head overhead and is unsuitable for the
 production GPU-only prefill path without a batched/fused GPU implementation.
+
+## Shared query tiles and GPU IVF/WMMA probe
+
+The independent WikiText-103 test trace (32K tokens, frozen codebooks fit
+only on Yuuka source) retains .9579/.7820/.7737 mass at 2K/8K/32K with
+the previous per-head selector, 1024 exact tokens, 2 tables and 16 probes.
+The WikiText block oracle at 32K is .8234. The held-out corpus consists
+of one document stream, not a full perplexity or task-quality evaluation.
+
+`group_trace.py` evaluates a common list for four query heads; group scores
+use max original-space Q/K centroid dot across the four heads. With
+2 tables, 64 buckets, 1024 exact tokens and 32-token blocks:
+
+| Dataset | Context | 8 probes, pool 16 | 16 probes, pool 32 | Shared block oracle |
+| --- | ---: | ---: | ---: | ---: |
+| Python stdlib | 8192 | .8681 | .8979 | .9326 |
+| Python stdlib | 32768 | .6500 | .7120 | .7748 |
+| WikiText | 8192 | .7195 | .7757 | .8165 |
+| WikiText | 32768 | .6989 | .7527 | .8048 |
+
+These traces only contain sampled rows, so they do not quantify sharing
+across query rows. `tile_ivf.py` uses the first row of each 16-query tile to
+choose remote blocks and independently causal-masks exact attention for
+every row; the selection is shared by four heads. It uses frozen calibrated
+codebooks and bounded pools, rather than the old trainable bucket router.
+The calibration and LoRA adaptation harness `train_ivf.py` supports the
+dense and MoE Qwen3.5 architectures and GPU-only model sharding.
+Causal future perturbation, duplicate/size checks, dense-limit parity and
+gradient tests passed. A two-device reduced Qwen3.6-config MoE fixture
+successfully calibrated and backpropagated to adapters on both devices.
+This fixture uses random weights and is not evidence of full 35B quality.
+
+The Qwen3.5-0.8B shared-tile pilot (unist3 RTX 3090) completed 64 LoRA
+steps, mixed 1024/2048/4096-token training windows, 512 exact tokens, 32
+buckets, 2 tables, 8 probes, pool 16, four 4096-token calibration windows,
+seed 2028. A first attempt without layer checkpointing exhausted GPU memory
+at 4K. Recomputing each decoder layer during backpropagation reduced peak
+allocated memory to 4.916 GiB and completed successfully. Mean heldout
+KL before/after adaptation, two code windows per length:
+
+| Context | Calibrated | Adapted |
+| ---: | ---: | ---: |
+| 1024 | .001994 | .002549 |
+| 2048 | .040773 | .039867 |
+| 4096 | .039554 | .039635 |
+| 8192 | .065868 | .059776 |
+
+The 8K mean CE is 1.4653 dense vs 1.5136 adapted; mean top-1 agreement
+is .9326. The new path has a larger exact budget than the old 208-token
+pilot; do not interpret the comparison as equal-compute. Checkpoint:
+`~/cyh/yuuka-ssa-train/ivf-pilot-v2/ssa-adapters.pt` on unist3.
+
+### GPU-only operator probe on gfx1151
+
+`bench/hip/sparse_attention_probe.hip` includes the original WMMA kernel
+with an opt-in selected 16-token logical tile list (four heads, 16 query rows
+per workgroup). `ssa_index_probe.cuh` implements GPU KV summarization,
+frozen code assignment, incremental chronological bucket append, bounded
+sampling/deduplication/rerank and causal list generation. It uses fixed
+64-bucket, 2-table, 8-probe, 16-pool geometry and a 1024-token maximum.
+The posting allocation is dense per bucket, O(n) with a large constant.
+The benchmark uses synthetic Q/K/V and random unit centroids; trained
+codebook integration is still pending. It is NOT enabled in runtime dispatch.
+
+```sh
+hipcc -O3 -std=c++17 --offload-arch=gfx1151 -Ibackend/hip/bridge \
+  -Ikernels/hip -I/opt/rocm/include bench/hip/sparse_attention_probe.hip \
+  -o /tmp/sparse_attention_probe
+/tmp/sparse_attention_probe
+```
+
+Second run, 128 query rows, 16 heads, FP16 paged KV, all timings HIP events:
+
+| History | Dense WMMA ms | Sparse-only ms | Initial build ms | Incremental append ms | Route ms | Route + sparse ms | Dense / (append + route + sparse) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2048 | .6168 | .3390 | .0436 | .0253 | .0603 | .4029 | 1.441 |
+| 8192 | 2.4983 | .3690 | .2421 | .0256 | .0638 | .4547 | 5.201 |
+| 32768 | 11.6280 | .3713 | .6373 | .0289 | .0853 | .5756 | 19.235 |
+| 131072 | 77.8326 | .5093 | 2.7339 | .0273 | .0943 | .6799 | 110.052 |
+
+Full-list output is bit-identical to dense WMMA; selected-list output
+matches an independent CPU reference (max absolute error <1e-5) for
+sampled rows/heads. Tested 4:1 and 8:1 GQA, partial query tile, randomized
+physical page mappings. GPU index lists are bounded, sorted, unique, causal,
+include local query tiles, and agree exactly for rebuilt vs appended index,
+also when not-yet-eligible appended blocks are hidden. Replaying the same
+GPU-generated lists gives identical outputs. The existing HIP build and
+dense fixture tests, Go test suite passed on aia1. These are attention
+subsystem timings for one appended chunk, not whole-prefill or model speed.
+The prototype uses sorted posting binary searches; do not claim strict
+linear complexity for this GPU path. Native runtime session ownership,
+rollback, decode, prefix reuse, dynamic shapes, graph dispatch, calibrated
+codebook export and model quality gates are all still needed.
