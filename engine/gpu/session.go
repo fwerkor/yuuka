@@ -39,6 +39,8 @@ type Session struct {
 	tracePlan      *hip.Plan
 	traceBufs      []*hip.Buffer
 	attentionTrace map[int]attentionTraceBuffers
+	ssaPrefill     map[int][8]*hip.Buffer
+	ssaFailed      bool
 
 	prefillPlans map[int]*hip.Plan
 	prefillGen   int64
@@ -194,6 +196,12 @@ func (s *Session) GraphActive() bool { return s.graph != nil }
 // Prefill processes prompt tokens. final selects whether the output logits are
 // required and whether the plan tail runs.
 func (s *Session) Prefill(tokens []int32, final bool) ([]float32, error) {
+	if s != nil && s.ssaPrefill != nil && s.ssaFailed {
+		return nil, fmt.Errorf("gpu: reset required after SSA execution failure")
+	}
+	if s != nil && s.ssaPrefill != nil && (s.position%32 != 0 || len(tokens)%32 != 0 || s.model.prefillRows%32 != 0) {
+		return nil, fmt.Errorf("gpu: experimental SSA requires aligned prefill")
+	}
 	if s == nil || s.closed {
 		return nil, fmt.Errorf("gpu: session is closed")
 	}
@@ -224,12 +232,16 @@ func (s *Session) Prefill(tokens []int32, final bool) ([]float32, error) {
 			return nil, err
 		}
 		last := final && start+n == len(tokens)
+		if s.ssaPrefill != nil {
+			s.ssaFailed = true
+		}
 		if err := plan.Execute(s.model.stream, 0, uint32(s.position), last, s.model.event); err != nil {
 			return nil, err
 		}
 		if err := s.model.event.Wait(); err != nil {
 			return nil, err
 		}
+		s.ssaFailed = false
 		s.position += n
 		start += n
 	}
@@ -245,6 +257,9 @@ func (s *Session) Prefill(tokens []int32, final bool) ([]float32, error) {
 // PrefillLogits processes tokens and returns logits for every position. It is
 // used by speculative verification and accepts at most maxSpecDraft tokens.
 func (s *Session) PrefillLogits(tokens []int32) ([][]float32, error) {
+	if s != nil && s.ssaPrefill != nil {
+		return nil, fmt.Errorf("gpu: experimental SSA supports prefill only")
+	}
 	if s == nil || s.closed {
 		return nil, fmt.Errorf("gpu: session is closed")
 	}
@@ -305,6 +320,9 @@ func (s *Session) PrefillLogits(tokens []int32) ([][]float32, error) {
 
 // SetPosition restores the absolute position after a speculative rollback.
 func (s *Session) SetPosition(position int) error {
+	if s != nil && s.ssaPrefill != nil {
+		return fmt.Errorf("gpu: experimental SSA does not support manual position changes")
+	}
 	if s == nil || s.closed {
 		return fmt.Errorf("gpu: session is closed")
 	}
@@ -347,6 +365,9 @@ func (s *Session) prefillPlan(rows int) (*hip.Plan, error) {
 // attempted first and falls back to normal submission on any validation or
 // launch failure.
 func (s *Session) Decode(token int32) ([]float32, error) {
+	if s != nil && s.ssaPrefill != nil {
+		return nil, fmt.Errorf("gpu: experimental SSA supports prefill only")
+	}
 	if s == nil || s.closed {
 		return nil, fmt.Errorf("gpu: session is closed")
 	}
@@ -443,6 +464,9 @@ func (s *Session) dropGraph() {
 
 // Snapshot serializes recurrent state. Full-attention KV is not copied.
 func (s *Session) Snapshot() ([]byte, error) {
+	if s != nil && s.ssaPrefill != nil {
+		return nil, fmt.Errorf("gpu: experimental SSA does not support snapshot")
+	}
 	if s == nil || s.closed {
 		return nil, fmt.Errorf("gpu: session is closed")
 	}
@@ -476,6 +500,9 @@ func (s *Session) Snapshot() ([]byte, error) {
 
 // Restore applies a Snapshot produced at the same geometry.
 func (s *Session) Restore(data []byte) error {
+	if s != nil && s.ssaPrefill != nil {
+		return fmt.Errorf("gpu: experimental SSA does not support restore")
+	}
 	if s == nil || s.closed {
 		return fmt.Errorf("gpu: session is closed")
 	}
@@ -531,6 +558,7 @@ func (s *Session) Reset() error {
 	if err := s.model.stream.Synchronize(); err != nil {
 		return err
 	}
+	s.ssaFailed = false
 	s.position = 0
 	s.decodeSteps = 0
 	return nil
@@ -539,6 +567,9 @@ func (s *Session) Reset() error {
 // ForwardTrace runs tokens through the trace plan and returns logits plus the
 // hidden state after every layer for the last token.
 func (s *Session) ForwardTrace(tokens []int32) ([]float32, [][]float32, error) {
+	if s != nil && s.ssaPrefill != nil {
+		return nil, nil, fmt.Errorf("gpu: experimental SSA supports prefill only")
+	}
 	if s == nil || s.closed {
 		return nil, nil, fmt.Errorf("gpu: session is closed")
 	}
@@ -581,6 +612,9 @@ func (s *Session) ForwardTrace(tokens []int32) ([]float32, [][]float32, error) {
 
 // ProfileStep executes one token with per-operation events on the normal plan.
 func (s *Session) ProfileStep(token int32) ([]hip.OpTime, error) {
+	if s != nil && s.ssaPrefill != nil {
+		return nil, fmt.Errorf("gpu: experimental SSA supports prefill only")
+	}
 	if s == nil || s.closed {
 		return nil, fmt.Errorf("gpu: session is closed")
 	}
@@ -626,6 +660,13 @@ func (s *Session) Close() error {
 		_ = plan.Close()
 	}
 	s.prefillPlans = nil
+	for _, scratch := range s.ssaPrefill {
+		for _, b := range scratch {
+			if b != nil {
+				_ = b.Close()
+			}
+		}
+	}
 	for _, buffers := range s.attentionTrace {
 		for _, buf := range []*hip.Buffer{buffers.q, buffers.k, buffers.v} {
 			if buf != nil {

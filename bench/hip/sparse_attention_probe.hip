@@ -1,5 +1,4 @@
 #include "../../kernels/hip/prefill/attention_wmma.hip"
-#include "ssa_index_probe.cuh"
 
 #include <algorithm>
 #include <chrono>

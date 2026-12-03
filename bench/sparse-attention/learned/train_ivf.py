@@ -118,20 +118,28 @@ def main():
     p.add_argument('--model',required=True);p.add_argument('--out',type=Path,required=True)
     p.add_argument('--train-file');p.add_argument('--eval-file');p.add_argument('--gpu-gib',type=int,default=0)
     p.add_argument('--exact-blocks',type=int,default=16);p.add_argument('--buckets',type=int,default=32)
-    p.add_argument('--probes',type=int,default=8);p.add_argument('--pool',type=int,default=16)
+    p.add_argument('--probes',type=int,default=8);p.add_argument('--pool',type=int,default=16);p.add_argument('--uniform',type=int,default=16)
     p.add_argument('--calibration-windows',type=int,default=4);p.add_argument('--calibration-length',type=int,default=4096)
     p.add_argument('--train-lengths',type=int,nargs='+',default=[512,1024,2048])
     p.add_argument('--eval-lengths',type=int,nargs='+',default=[1024,2048,4096,8192])
     p.add_argument('--eval-windows',type=int,default=2);p.add_argument('--stride',type=int,default=16)
     p.add_argument('--steps',type=int,default=64);p.add_argument('--lr',type=float,default=1e-4)
-    p.add_argument('--no-layer-checkpoint',action='store_true');p.add_argument('--kl-weight',type=float,default=.9);p.add_argument('--seed',type=int,default=2028)
+    p.add_argument('--init-adapter',type=Path);p.add_argument('--no-layer-checkpoint',action='store_true');p.add_argument('--kl-weight',type=float,default=.9);p.add_argument('--seed',type=int,default=2028)
     a=p.parse_args()
     if a.out.exists():raise ValueError('output already exists')
     if min(a.calibration_length,a.calibration_windows,a.eval_windows,a.stride,*a.train_lengths,*a.eval_lengths)<1 or a.steps<0 or not 0<=a.kl_weight<=1:
         raise ValueError('invalid training configuration')
     torch.manual_seed(a.seed);rng=random.Random(a.seed)
-    cfg=TileConfig(exact_blocks=a.exact_blocks,buckets=a.buckets,probes=a.probes,pool=a.pool)
+    cfg=TileConfig(exact_blocks=a.exact_blocks,buckets=a.buckets,probes=a.probes,pool=a.pool,uniform=a.uniform)
     model=IVFPilot(a.model,cfg,a.gpu_gib)
+    if a.init_adapter:
+        state=torch.load(a.init_adapter,map_location='cpu',weights_only=True)
+        if state['base']!=a.model or len(state['lora'])!=len(model.adapters):
+            raise ValueError('incompatible adapter initialization')
+        with torch.no_grad():
+            for module,weights in zip(model.adapters,state['lora']):
+                module.a.copy_(weights['a']);module.b.copy_(weights['b']);module.scale=weights['scale']
+
     if not a.no_layer_checkpoint:model.enable_layer_checkpointing()
     train,hold=load_corpus(model.tokenizer,a.train_file,a.eval_file)
     if len(train)<max(a.calibration_length,*a.train_lengths) or len(hold)<sum(a.eval_lengths)*a.eval_windows:
@@ -148,6 +156,7 @@ def main():
         train_tokens=len(train),holdout_tokens=len(hold))
     model.calibrate([batch(a.calibration_length) for _ in range(a.calibration_windows)],a.seed)
     log('calibrated',metrics=model.evaluate(eval_ids,False,a.stride))
+    if a.init_adapter:log('initialized',metrics=model.evaluate(eval_ids,True,a.stride))
     opt=torch.optim.AdamW(model.adapter_params(),lr=a.lr)
     for step in range(a.steps):
         start=time.monotonic();ids=batch(a.train_lengths[step%len(a.train_lengths)])

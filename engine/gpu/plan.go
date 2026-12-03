@@ -692,7 +692,7 @@ func (m *Model) buildPrefillPlan(s *Session, rows int, outputMode prefillOutput)
 	p := &m.prefill
 	rows64 := int64(rows)
 	lastOff := uint64(rows-1) * uint64(cfg.HiddenSize) * 4
-	crop := s.attentionTrace == nil && outputMode == prefillLastLogit && cfg.BlockCount > 0 && !cfg.IsRecurrent(cfg.BlockCount-1)
+	crop := s.ssaPrefill == nil && s.attentionTrace == nil && outputMode == prefillLastLogit && cfg.BlockCount > 0 && !cfg.IsRecurrent(cfg.BlockCount-1)
 	embedding, err := m.weight("token_embd.weight")
 	if err != nil {
 		return nil, err
@@ -903,7 +903,11 @@ func (m *Model) addPrefillFullAttention(plan *hip.Plan, s *Session, layerIndex i
 	useBlas := m.attentionBlasEnabled && !m.forceTiledAttention &&
 		!hip.PrefillAttentionMMA(cfg.HeadCount, cfg.KVHeadCount, int(headDim),
 			int(rows), s.position, m.kvType)
-	if useBlas {
+	if scratch, ok := s.ssaPrefill[layerIndex]; ok {
+		if err := plan.AddAttentionPrefillSSA(p.q, m.poolK[layerIndex], m.poolV[layerIndex], p.attn, s.tableBuf, scratch, int(rows), s.capacity, m.blockSize, scale); err != nil {
+			return err
+		}
+	} else if useBlas {
 		if err := plan.AddAttentionPrefillPagedBlasOffsetFormatAt(p.q, 0, m.poolK[layerIndex],
 			m.poolV[layerIndex], p.attn, 0, s.tableBuf, p.attentionBlas,
 			cfg.KVHeadCount, cfg.HeadCount, int(headDim), int(kvDim), int(queryRows),

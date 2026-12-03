@@ -228,7 +228,7 @@ pilot; do not interpret the comparison as equal-compute. Checkpoint:
 
 `bench/hip/sparse_attention_probe.hip` includes the original WMMA kernel
 with an opt-in selected 16-token logical tile list (four heads, 16 query rows
-per workgroup). `ssa_index_probe.cuh` implements GPU KV summarization,
+per workgroup). `kernels/hip/attention/ssa_index.cuh` implements GPU KV summarization,
 frozen code assignment, incremental chronological bucket append, bounded
 sampling/deduplication/rerank and causal list generation. It uses fixed
 64-bucket, 2-table, 8-probe, 16-pool geometry and a 1024-token maximum.
@@ -265,3 +265,65 @@ The prototype uses sorted posting binary searches; do not claim strict
 linear complexity for this GPU path. Native runtime session ownership,
 rollback, decode, prefix reuse, dynamic shapes, graph dispatch, calibrated
 codebook export and model quality gates are all still needed.
+
+## Real Qwen3.6 runtime integration and BF16 adaptation
+
+The experimental session prefill path now invokes the same GPU index and
+sparse WMMA directly in the ordinary model execution plan. The session owns
+separate unit/raw books, means, codes, postings, bucket counts and selected
+tile buffers for each full-attention layer. Books are exported from the
+training trace with `export_books.py`; no held-out keys are used to fit them.
+The test-only enablement requires 16 query heads, 2 KV heads, head width 256,
+FP16 KV, aligned 32-token capacity and prefill chunks. Normal dispatch is
+unchanged. Decode, manual position changes, snapshot/restore and alternate
+execution paths are explicitly unsupported; a failed execution requires
+Reset before further prefill, and position-zero prefill resets index counts.
+This is not yet an end-user CLI mode.
+
+On aia1, Qwen3.6-35B-A3B UD-IQ2_XXS, F16 KV, 512-token chunks, one WikiText
+test document stream, using codebooks calibrated on separate source code:
+
+| Context | Dense tok/s | SSA tok/s | Speedup | KL dense to SSA | Dense CE | SSA CE | Top-1 agreement |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 1269.263 | 1529.609 | 1.2051 | .030878 | 2.235412 | 2.196572 | .937500 |
+| 32768 | 704.448 | 1412.091 | 2.0045 | .077216 | 1.369229 | 1.416089 | .890625 |
+
+Timing includes actual model prefill and index update/routing but excludes
+model loading and offline codebook fitting. For matched compute, query
+cropping is disabled on both paths and logits are requested at each 512
+token boundary. One timing run per condition, dense first, with only
+16/64 logit samples respectively; CE is not a full-corpus perplexity
+measurement. No adapter weights were applied. The comparison is against
+Yuuka's own dense runtime, not llama.cpp. HIP build, Go suite, HIP Go vet
+and the existing dense/trace fixture tests passed. No production service
+was changed.
+
+```sh
+python bench/sparse-attention/learned/export_books.py --train /path/packed-train --out /path/books
+go test -c -tags hip -o /tmp/gpu-ssa.test ./engine/gpu
+YUUKA_TRACE_MODEL=/path/model.gguf YUUKA_TRACE_PROMPT=/path/holdout.txt \
+YUUKA_SSA_BOOKS=/path/books YUUKA_TRACE_TOKENS=32768 \
+LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}" /tmp/gpu-ssa.test \
+  -test.v -test.run '^TestGPURealSSAPrefill$' -test.timeout=30m
+```
+
+On unist2, all 26 official BF16 shards were downloaded at pinned revision
+345d467b117d1fd5eda9b879a5988de9ae5f47a7 and verified against SHA256.
+Three A6000 devices successfully ran 16 LoRA adaptation steps at
+1024/2048 tokens using the 512-token shared-tile budget, 1,720,320
+trainable parameters, 10 full-attention layers. Peak allocated memory
+24.868/26.257/22.600 GiB. One heldout code window per length:
+
+| Context | Calibrated KL | Adapted KL | Adapted Top-1 |
+| ---: | ---: | ---: | ---: |
+| 1024 | .048112 | .034840 | .968750 |
+| 2048 | .037422 | .029454 | 1.000000 |
+| 4096 | .043611 | .047175 | .960938 |
+
+Checkpoint: `~/cyh/yuuka-ssa-train/qwen36-ivf-pilot-v1/ssa-adapters.pt`.
+A second run uses initialization from these adapter weights, recalibrates
+frozen codebooks on training windows, and matches HIP's 1024-token budget,
+64 buckets, 2 tables, 8 probes, pool 16, uniform grid 32 and four-head
+sharing. It is an adaptation experiment, not an exact CPU/GPU selection
+parity result; tie ordering and numerical precision may differ.
+The adapted weights have not yet been converted or quantized into GGUF.

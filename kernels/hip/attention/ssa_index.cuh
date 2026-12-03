@@ -15,7 +15,7 @@ static_assert(Tables*Probes*Pool+Uniform<=Padded);
 __global__ void summarize(const __half *k,const int32_t *page,int page_size,
                           float *mean,int capacity,int start,int count,int kv_heads) {
     const int b=start+blockIdx.x,kv=blockIdx.y,d=threadIdx.x;
-    if (blockIdx.x>=count) return;
+    if (int(blockIdx.x)>=count) return;
     float sum=0;
     for(int i=0;i<Block;++i){
         int pos=b*Block+i,physical=page[pos/page_size]*page_size+pos%page_size;
@@ -28,7 +28,7 @@ __global__ void summarize(const __half *k,const int32_t *page,int page_size,
 __global__ void assign(const float *mean,const float *unit,int32_t *codes,
                        int capacity,int start,int count) {
     const int b=start+blockIdx.x,kv=blockIdx.y,t=blockIdx.z;
-    if(blockIdx.x>=count)return;
+    if(int(blockIdx.x)>=count)return;
     const int lane=threadIdx.x%32,wave=threadIdx.x/32;
     __shared__ float scores[Buckets];
     const float *x=mean+(int64_t(kv)*capacity+b)*HD;

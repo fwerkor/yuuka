@@ -1332,6 +1332,27 @@ yuuka_status validate_attention_prefill_paged_plan_op(const yuuka_op & op) {
         !buffer_range_ok(op.buf[2], op.off[2], pool_bytes)) {
         return fail(YUUKA_ERR_INVALID_ARGUMENT, "paged prefill attention pool is too small or unaligned");
     }
+    if ((op.flags & YUUKA_OP_FLAG_PREFILL_SSA) != 0) {
+        if (heads != 16 || kv_heads != 2 || head_dim != 256 ||
+            dtype != YUUKA_DTYPE_F16 || op.u[3] != 0 || op.n[5] != 0 ||
+            capacity % 32 != 0 || rows % 32 != 0 || capacity > 262144 ||
+            (op.flags & ~(YUUKA_OP_FLAG_TAIL | YUUKA_OP_FLAG_PREFILL_SSA)) != 0 ||
+            op.buf[5] != nullptr || op.buf[6] != nullptr) {
+            return fail(YUUKA_ERR_UNSUPPORTED, "SSA requires aligned 16:2 gated F16 prefill");
+        }
+        const uint64_t blocks = capacity/32, lists = rows/16*4, entries = 2*2*64;
+        const uint64_t required[] = {entries*256*4, entries*256*4,
+            2*blocks*256*4, 2*2*blocks*4, entries*blocks*4, entries*4,
+            lists*64*4, lists*4};
+        for (int i=7; i<=14; ++i) {
+            if (op.off[i] % 4 || !buffer_range_ok(op.buf[i],op.off[i],required[i-7]))
+                return fail(YUUKA_ERR_INVALID_ARGUMENT, "SSA buffer %d too small",i);
+            for (int j=0; j<i; ++j)
+                if (op.buf[i]==op.buf[j])
+                    return fail(YUUKA_ERR_INVALID_ARGUMENT, "SSA buffer %d aliases %d",i,j);
+        }
+        return YUUKA_OK;
+    }
     const uint32_t split_flag = op.flags & YUUKA_OP_FLAG_PREFILL_SPLIT_MASK;
     if (op.buf[6] != nullptr) {
         if (head_dim != 256 || heads / kv_heads != 4 ||
@@ -2941,7 +2962,17 @@ yuuka_status execute_op(yuuka_op const & op, int32_t token, uint32_t position,
                             static_cast<unsigned long long>(rows),
                             static_cast<unsigned long long>(capacity));
             }
-            if ((op.flags & YUUKA_OP_FLAG_PREFILL_BLAS) != 0 && first + rows >= 2048) {
+            if ((op.flags & YUUKA_OP_FLAG_PREFILL_SSA) != 0) {
+                const hipError_t error = yuuka::launch_attention_prefill_ssa_f32(
+                    op_ptr<float>(op,3),op_ptr<const float>(op,0),
+                    op_ptr<const void>(op,1),op_ptr<const void>(op,2),
+                    op_ptr<const int32_t>(op,4),int(op.u[0]),int(capacity),int(rows),int(first),
+                    op.f[0],op_ptr<const float>(op,7),op_ptr<const float>(op,8),
+                    op_ptr<float>(op,9),op_ptr<int32_t>(op,10),op_ptr<int32_t>(op,11),
+                    op_ptr<int32_t>(op,12),op_ptr<int32_t>(op,13),op_ptr<int32_t>(op,14),stream);
+                if (error != hipSuccess)
+                    return fail(YUUKA_ERR_DEVICE,"SSA prefill: %s",hip_error(error));
+            } else if ((op.flags & YUUKA_OP_FLAG_PREFILL_BLAS) != 0 && first + rows >= 2048) {
                 const int rc = yuuka::launch_attention_prefill_paged_blas_f16(
                     op_ptr<float>(op, 3), op_ptr<const float>(op, 0),
                     op_ptr<const void>(op, 1), op_ptr<const void>(op, 2),

@@ -2132,6 +2132,38 @@ func (p *Plan) addAttentionPrefillPaged(q *Buffer, qOff uint64, kPool, vPool, ou
 		kvHeads, heads, headDim, kvDim, rows, capacity, blockSize, scale, dtype, 0, dense, false)
 }
 
+// AddAttentionPrefillSSA appends the experimental aligned Qwen3.6 route.
+func (p *Plan) AddAttentionPrefillSSA(q, k, v, out, table *Buffer, scratch [8]*Buffer, rows, capacity, page int, scale float32) error {
+	if rows <= 0 || rows%32 != 0 || capacity < rows || capacity%32 != 0 || capacity > 262144 || page <= 0 {
+		return errors.New("hip: invalid SSA prefill geometry")
+	}
+	if err := p.check(q, k, v, out, table); err != nil {
+		return err
+	}
+	if err := p.check(scratch[:]...); err != nil {
+		return err
+	}
+	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION_PREFILL_PAGED, flags: C.YUUKA_OP_FLAG_PREFILL_SSA}
+	op.buf[0] = q.ptr
+	op.buf[1] = k.ptr
+	op.buf[2] = v.ptr
+	op.buf[3] = out.ptr
+	op.buf[4] = table.ptr
+	for i, b := range scratch {
+		op.buf[7+i] = b.ptr
+	}
+	op.n[0] = 2
+	op.n[1] = 16
+	op.n[2] = 256
+	op.n[3] = 512
+	op.n[4] = C.uint64_t(rows)
+	op.u[0] = C.uint32_t(page)
+	op.u[1] = C.uint32_t(capacity)
+	op.u[2] = C.YUUKA_DTYPE_F16
+	op.f[0] = C.float(scale)
+	return p.add(op)
+}
+
 func (p *Plan) addAttentionPrefillPagedFlag(q *Buffer, qOff uint64, kPool, vPool, out *Buffer, outOff uint64, table, partial *Buffer, kvHeads, heads, headDim, kvDim, rows, capacity, blockSize int, scale float32, dtype tensor.DType, displacement uint32, dense, tiled bool) error {
 	if rows <= 0 || heads <= 0 || kvHeads <= 0 || headDim <= 0 || heads%kvHeads != 0 ||
 		kvDim != kvHeads*headDim || capacity < rows ||
