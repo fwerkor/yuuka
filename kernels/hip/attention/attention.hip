@@ -341,7 +341,7 @@ __global__ void attention_paged_flash_kernel(
     const int32_t * block_table, const int32_t * dynamic, int block_size,
     int heads, int head_dim, int kv_dim, int position, int ntiles, int tile_length,
     float scale, uint32_t dtype, const int32_t *selected = nullptr,
-    const int32_t *counts = nullptr) {
+    const int32_t *counts = nullptr, int selected_stride = 64) {
     constexpr int kHeads = kGroup / kSubgroups;
     static_assert(kGroup % kSubgroups == 0, "subgroup must divide the group");
     const int kvh = blockIdx.x / kSubgroups;
@@ -355,7 +355,7 @@ __global__ void attention_paged_flash_kernel(
     const int length = Sparse ? (counts[blockIdx.x]-1)*16+position%16+1
                               : (dynamic != nullptr ? dynamic[1] : position) + 1;
     auto logical_position=[&](int p){
-        if constexpr (Sparse) return selected[blockIdx.x*64+p/16]*16+p%16;
+        if constexpr (Sparse) return selected[blockIdx.x*selected_stride+p/16]*16+p%16;
         else return p;
     };
     const int start = tile * tile_length;
@@ -567,17 +567,18 @@ __global__ void attention_flash_combine_kernel(
 namespace yuuka {
 
 // Four-head groups share the selected list; use the normal split-key
-// reduction with a fixed maximum of eight 128-key partitions.
+// reduction with a budget-bounded number of 128-key partitions.
 hipError_t launch_ssa_decode_f32(float *out,const float *q,
     const void *k,const void *v,const int32_t *page,int page_size,int position,
-    float scale,const int32_t *selected,const int32_t *counts,float *partial,
+    float scale,const int32_t *selected,const int32_t *counts,float *partial,int stride,
     hipStream_t stream) {
-    constexpr int heads=16,hd=256,tile=128,ntiles=8,threads=128;
+    constexpr int heads=16,hd=256,tile=128,threads=128;
+    const int ntiles=stride*16/tile;
     constexpr size_t shared=(2*tile*4+2*4)*sizeof(float);
     attention_paged_flash_kernel<8,2,false,2,true>
         <<<dim3(4,ntiles),threads,shared,stream>>>(q,k,v,partial,page,nullptr,
             page_size,heads,hd,512,position,ntiles,tile,scale,YUUKA_DTYPE_F16,
-            selected,counts);
+            selected,counts,stride);
     hipError_t status=hipGetLastError();if(status!=hipSuccess)return status;
     attention_flash_combine_kernel<false,true>
         <<<heads*4,64,0,stream>>>(out,partial,nullptr,q,heads,hd,ntiles,

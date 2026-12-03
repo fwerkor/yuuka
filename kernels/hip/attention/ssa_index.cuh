@@ -84,22 +84,24 @@ __device__ float group_score(const float *q,const float *k,int lane){
     return best;
 }
 
+template<int ProbeCount=Probes,int PoolCount=Pool,int GridCount=Uniform,int SortCount=Padded>
 __global__ void select(const float *q,const float *mean,const float *raw,
                        const int32_t *post,const int32_t *sizes,int capacity,
                        int heads,int kv_heads,int rows,int position,
-                       int32_t *out,int32_t *counts) {
+                       int32_t *out,int32_t *counts,int exact=Exact) {
+    static_assert(Tables*ProbeCount*PoolCount+GridCount<=SortCount);
     const int group=blockIdx.x,r=blockIdx.y,tid=threadIdx.x,lane=tid%32,wave=tid/32;
     const int kv=group/(heads/(kv_heads*4));
     const int qpos=position+r*Tile,last=position+min(rows,(r+1)*Tile)-1;
     const int current=qpos/Block,first=max(0,current-Local+1);
     const int64_t dest=int64_t(r)*gridDim.x+group;
     const float *query=q+(int64_t(r*Tile)*heads+group*4)*2*HD;
-    __shared__ int ids[Padded];
-    __shared__ float score[Padded];
+    __shared__ int ids[SortCount];
+    __shared__ float score[SortCount];
     __shared__ float bucket_score[Tables*Buckets];
     __shared__ int bucket_count[Tables*Buckets];
-    __shared__ int chosen[Tables*Probes];
-    for(int i=tid;i<Padded;i+=Threads)ids[i]=INT_MAX;
+    __shared__ int chosen[Tables*ProbeCount];
+    for(int i=tid;i<SortCount;i+=Threads)ids[i]=INT_MAX;
     for(int i=wave;i<Tables*Buckets;i+=Waves){
         int64_t ix=int64_t(kv)*Tables*Buckets+i;
         int n=before(post+ix*capacity,sizes[ix],first);
@@ -110,40 +112,40 @@ __global__ void select(const float *q,const float *mean,const float *raw,
     __syncthreads();
     if(tid<Tables){
         int offset=tid*Buckets;
-        for(int p=0;p<Probes;++p){
+        for(int p=0;p<ProbeCount;++p){
             int best=0;
             for(int i=1;i<Buckets;++i)
                 if(bucket_score[offset+i]>bucket_score[offset+best])best=i;
             int slot=offset+best;
-            chosen[tid*Probes+p]=bucket_score[slot]==-INFINITY?-1:slot;
+            chosen[tid*ProbeCount+p]=bucket_score[slot]==-INFINITY?-1:slot;
             bucket_score[slot]=-INFINITY;
         }
     }
     __syncthreads();
-    for(int i=tid;i<Tables*Probes*Pool;i+=Threads){
-        int slot=chosen[i/Pool],j=i%Pool;
+    for(int i=tid;i<Tables*ProbeCount*PoolCount;i+=Threads){
+        int slot=chosen[i/PoolCount],j=i%PoolCount;
         if(slot<0)continue;
-        int n=bucket_count[slot],take=min(n,Pool);
+        int n=bucket_count[slot],take=min(n,PoolCount);
         if(j>=take)continue;
         int loc=take==1?0:int(int64_t(j)*(n-1)/(take-1));
         int64_t ix=int64_t(kv)*Tables*Buckets+slot;
         ids[i]=post[ix*capacity+loc];
     }
-    if(tid<Uniform){
-        int n=max(0,first-1),take=min(n,Uniform);
-        if(tid<take)ids[Tables*Probes*Pool+tid]=take==1?1:1+int(int64_t(tid)*(n-1)/(take-1));
+    for(int j=tid;j<GridCount;j+=Threads){
+        int n=max(0,first-1),take=min(n,GridCount);
+        if(j<take)ids[Tables*ProbeCount*PoolCount+j]=take==1?1:1+int(int64_t(j)*(n-1)/(take-1));
     }
     __syncthreads();
     // Sorting the bounded pool makes deduplication independent of history.
-    for(int k=2;k<=Padded;k*=2)for(int j=k/2;j>0;j/=2){
-        for(int i=tid;i<Padded;i+=Threads){
+    for(int k=2;k<=SortCount;k*=2)for(int j=k/2;j>0;j/=2){
+        for(int i=tid;i<SortCount;i+=Threads){
             int other=i^j;if(other<=i)continue;
             int a=ids[i],b=ids[other];bool up=(i&k)==0;
             if((up&&a>b)||(!up&&a<b)){ids[i]=b;ids[other]=a;}
         }
         __syncthreads();
     }
-    for(int i=wave;i<Padded;i+=Waves){
+    for(int i=wave;i<SortCount;i+=Waves){
         int id=ids[i];float s=-INFINITY;
         if(id!=INT_MAX&&(i==0||id!=ids[i-1]))
             s=group_score(query,mean+(int64_t(kv)*capacity+id)*HD,lane);
@@ -151,8 +153,8 @@ __global__ void select(const float *q,const float *mean,const float *raw,
     }
     __syncthreads();
     // Descending score with deterministic ID tie break.
-    for(int k=2;k<=Padded;k*=2)for(int j=k/2;j>0;j/=2){
-        for(int i=tid;i<Padded;i+=Threads){
+    for(int k=2;k<=SortCount;k*=2)for(int j=k/2;j>0;j/=2){
+        for(int i=tid;i<SortCount;i+=Threads){
             int other=i^j;if(other<=i)continue;
             float a=score[i],b=score[other];int ai=ids[i],bi=ids[other];
             bool better=a>b||(a==b&&ai<bi),up=(i&k)==0;
@@ -161,7 +163,7 @@ __global__ void select(const float *q,const float *mean,const float *raw,
         __syncthreads();
     }
     if(tid==0){
-        int32_t *dst=out+dest*Stride;
+        int32_t *dst=out+dest*exact*2;
         int used=0;
         auto emit=[&](int block){
             int key=block*2;dst[used++]=key;
@@ -170,7 +172,7 @@ __global__ void select(const float *q,const float *mean,const float *raw,
         // Sink first. Remote blocks are sorted before local ones; first tile
         // is always visible, preventing an all-masked softmax initialization.
         if(first>0)emit(0);
-        int max_remote=Exact-(last/Block-first+1)-(first>0);
+        int max_remote=exact-(last/Block-first+1)-(first>0);
         int remote=0;
         while(remote<max_remote&&score[remote]!=-INFINITY)++remote;
         for(int i=1;i<remote;++i){

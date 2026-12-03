@@ -239,7 +239,7 @@ codebook integration is still pending. It is NOT enabled in runtime dispatch.
 ```sh
 hipcc -O3 -std=c++17 --offload-arch=gfx1151 -Ibackend/hip/bridge \
   -Ikernels/hip -I/opt/rocm/include bench/hip/sparse_attention_probe.hip \
-  -o /tmp/sparse_attention_probe
+  kernels/hip/attention/attention.hip -o /tmp/sparse_attention_probe
 /tmp/sparse_attention_probe
 ```
 
@@ -397,3 +397,59 @@ Set `YUUKA_SSA_DECODE_TOKENS=64` for the forced continuation test,
 or set only `YUUKA_SSA_BOOKS=/path/export` to evaluate the same codebooks
 without adapters. `YUUKA_SSA_NO_REUSE=1` selects the per-token retrieval
 control. Tests remain opt-in and production dispatch is unchanged.
+
+## Budget and candidate-pool sweep
+
+The optional diagnostic flags now support a fixed exact-attention budget
+of 1024, 2048 or 4096 tokens, independent of the context length. The wide
+selector probes 16 buckets per table, samples 32 postings per bucket and
+128 uniformly spaced blocks, then deduplicates and reranks a fixed-size
+pool. The original 1024-token, 8-probe, 16-posting, 32-uniform configuration
+remains the default. The GPU selection list and split-key partial buffers
+are sized from the chosen budget. The same codebooks are used for both
+narrow and wide selectors. No LoRA is required.
+
+Same quantized Qwen3.6 IQ2_XXS model on aia1, WikiText stream, BF16
+codebooks exported from pilot v2, 512-token prefill chunks and 64 forced
+continuation tokens, shared decode tile selection, no adapters:
+
+| Context | Budget | Selector | Dense pp tok/s | SSA pp tok/s | Dense tg tok/s | SSA tg tok/s | Prefill KL | Decode KL |
+| ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32768 | 1024 | narrow | 702.150 | 1422.709 | 43.561 | 56.962 | .078112 | .165321 |
+| 32768 | 1024 | wide | 704.645 | 1404.109 | 45.279 | 57.648 | .055713 | .176393 |
+| 32768 | 2048 | wide | 701.859 | 1332.364 | 44.075 | 58.797 | .017859 | .056625 |
+| 32768 | 4096 | wide | 659.336 | 1232.526 | 45.023 | 57.403 | .011005 | .041185 |
+| 65536 | 1024 | narrow | 442.358 | 1418.195 | 35.643 | 63.239 | .177625 | .704053 |
+
+The 64K run demonstrates 3.2060x prefill and 1.7742x decode throughput,
+but the quality degradation is substantial. Prefill CE is 1.496851
+dense vs 1.556746 sparse. At 32K, the 2048/4096 wide budget CE is
+1.376695/1.370721, compared with the dense CE of 1.369229. Decode top-1
+agreement is 96.875%/98.4375%, respectively. The 4096 run had a slower
+dense timing; use the absolute throughputs rather than extrapolating a
+precise comparative speedup. All measurements are single runs, not
+statistically repeated results. The earlier 8K benchmark used
+quantized-trace rather than BF16-calibrated books. These measurements
+are not a task-level quality guarantee.
+
+The matched-codebook ablation from the preceding run at 32K showed that
+the BF16 codebooks alone outperform the quantized-trace books in forced
+decode KL (.165321 versus .321623), while adding the BF16-trained LoRA
+increases decode KL to .175100 and reduces throughput from 56.962 to
+34.854 tok/s. Prefill KL with the adapter increases to .088234 from
+.078112, although CE improves slightly (1.414556 vs 1.432886). These
+results do not justify deploying the adapter by default.
+
+Set `YUUKA_SSA_BUDGET=2048` or `4096` and `YUUKA_SSA_WIDE=1` to
+reproduce the larger-budget comparisons. The normal inference path is
+unchanged. The new opt-in `TestGPURealSSARetrieval` uses three distinct
+six-digit values inserted at 10%, 50%, and 90% depth in independent
+offsets of the held-out text stream. It applies the Qwen chat template,
+uses greedy decode, scores exact stripped answers separately for each
+path, and resets the same session between cases. This is a small
+controlled retrieval diagnostic, not a standard RULER score.
+
+A 64K/128K 2048-token quality sweep and the retrieval diagnostics have
+been launched serially; the first 128K attempt at the original budget
+stopped at the resource guard after completing 64K. No 128K result
+is claimed yet.

@@ -170,6 +170,11 @@ typedef enum yuuka_op_code {
  * codes, postings, counts, selected tiles/counts and decode partials. */
 #define YUUKA_OP_FLAG_PREFILL_SSA 0x20u
 #define YUUKA_OP_FLAG_SSA_REUSE 0x40u
+/* SSA budget field: zero = 1024, 1 = 2048, 2 = 4096 tokens. */
+#define YUUKA_OP_FLAG_SSA_BUDGET_MASK 0x180u
+#define YUUKA_OP_FLAG_SSA_BUDGET_2048 0x80u
+#define YUUKA_OP_FLAG_SSA_BUDGET_4096 0x100u
+#define YUUKA_OP_FLAG_SSA_WIDE 0x200u
 
 /* GEMM implementation selection carried in yuuka_op.u[1]. AUTO uses the
  * compiled default for the dtype. BLAS is the rocBLAS route and requires FP16

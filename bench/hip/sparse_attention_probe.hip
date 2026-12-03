@@ -161,7 +161,7 @@ void run(int length, int rows, int budget, int heads) {
     }
     check(hipEventDestroy(e0));check(hipEventDestroy(e1));
     auto route=[&](){
-        select<<<dim3(groups,tiles),Threads>>>(dq.p,means.p,book.p,posts.p,sizes.p,
+        select<><<<dim3(groups,tiles),Threads>>>(dq.p,means.p,book.p,posts.p,sizes.p,
             blocks,heads,kv_heads,rows,position,selection.p,selection_count.p);
         check(hipGetLastError());
     };

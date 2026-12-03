@@ -40,6 +40,8 @@ type Session struct {
 	traceBufs                 []*hip.Buffer
 	attentionTrace            map[int]attentionTraceBuffers
 	ssaPrefill                map[int][9]*hip.Buffer
+	ssaBudget                 int
+	ssaWide                   bool
 	ssaFailed                 bool
 	ssaReusePlan              *hip.Plan
 	ssaDecodeTile             int

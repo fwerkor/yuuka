@@ -28,10 +28,20 @@ func enableSSAPrefill(s *Session, dir string) error {
 		cfg.HeadCount != 16 || cfg.KVHeadCount != 2 || cfg.HeadDim != 256 || s.model.kvType != tensor.F16 || s.capacity > 262144 {
 		return fmt.Errorf("incompatible SSA diagnostic geometry")
 	}
+	s.ssaBudget = 1024
+	if v := os.Getenv("YUUKA_SSA_BUDGET"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || (n != 1024 && n != 2048 && n != 4096) {
+			return fmt.Errorf("invalid SSA budget %q", v)
+		}
+		s.ssaBudget = n
+	}
+	s.ssaWide = os.Getenv("YUUKA_SSA_WIDE") == "1"
+	budget := uint64(s.ssaBudget)
 	blocks := uint64(s.capacity / 32)
 	lists := uint64((s.model.prefillRows + 15) / 16 * 4)
 	entries := uint64(256)
-	sizes := [9]uint64{entries * 256 * 4, entries * 256 * 4, 2 * blocks * 256 * 4, 4 * blocks * 4, entries * blocks * 4, entries * 4, lists * 64 * 4, lists * 4, 16 * 8 * 258 * 4}
+	sizes := [9]uint64{entries * 256 * 4, entries * 256 * 4, 2 * blocks * 256 * 4, 4 * blocks * 4, entries * blocks * 4, entries * 4, lists * (budget / 16) * 4, lists * 4, 16 * (budget / 128) * 258 * 4}
 	s.ssaPrefill = make(map[int][9]*hip.Buffer)
 	for layer := 0; layer < cfg.BlockCount; layer++ {
 		if cfg.IsRecurrent(layer) {
