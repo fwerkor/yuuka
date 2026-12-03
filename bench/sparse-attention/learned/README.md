@@ -518,3 +518,114 @@ making all prefill tokens more expensive. Original defaults and normal
 dispatch remain unchanged. HIP compilation, Go tests/vet, adapter parity
 and dense regressions passed; the end-to-end mixture/refresh sweep is a
 separate experiment and should be evaluated before selecting new defaults.
+
+## Full-model routing ablation, layer budgets, and explicit runtime
+
+The balanced score that improved the offline mass proxy regressed full-model
+quality. On the 32K WikiText stream, same BF16-calibrated codebooks and
+2048 wide prefill budget, no adapters:
+
+| Selector | Decode budget | Refresh | pp tok/s | tg tok/s | Prefill KL | Decode KL |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Max dot | 2048 | 16 | 1332.364 | 58.797 | .017859 | .056625 |
+| Head mixture | 2048 | 16 | 1153.002 | 58.674 | .060747 | .272779 |
+| Head mixture | 4096 | 16 | 1250.529 | 57.656 | .060747 | .154580 |
+| Head mixture | 4096 | 4 | 1318.461 | 48.500 | .060747 | .136022 |
+
+Keep max-dot retrieval as the default. Higher teacher-mass proxy alone
+does not justify deployment.
+
+`layer_budget.py` solves the exact discrete allocation problem under a
+fixed sum of budgets, using only the training trace. The DP and brute
+force unit tests passed. For ten layers and total budget 20480, maximizing
+mean attention mass over the available 1024/2048/4096 choices selected
+2048 for every layer. Both held-out proxy scores were therefore unchanged.
+Full-model equal-sum ablations (32K, max-dot wide, same books, both prefill
+and decode layer overrides):
+
+| Allocation | Dense pp tok/s | SSA pp tok/s | SSA tg tok/s | Prefill KL | Decode KL |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Uniform | 701.859 | 1332.364 | 58.797 | .017859 | .056625 |
+| Early-heavy | 839.676 | 1338.806 | 55.433 | .020840 | .064628 |
+| Late-heavy | 715.595 | 1337.863 | 58.807 | .027518 | .126521 |
+
+Early-heavy raises layers 3,7 to 4096 and lowers 27,31,35,39 to 1024.
+Late-heavy raises 35,39 to 4096 and lowers 3,7,11,15 to 1024.
+All other layers use 2048. Neither heuristic improves KL. Individual
+dense timings fluctuate substantially, so do not overinterpret their
+ratios. These results do not rule out other model-loss-sensitive
+allocations.
+
+The HIP single-request `Runtime.EnableSSA(SSAOptions{...})` now allows
+explicit opt-in with separately configurable prefill/decode layer maps.
+It validates compatible geometry and finite FP32 books, copies the
+caller-owned maps, allocates per-layer state transactionally, and builds
+both refresh and reuse plans. It rejects changing the prefill chunk
+after activation. The caller must supply codebooks from a compatible
+model; file validation does not identify the training source or prove
+quality. CLI `run` and `bench` expose `--ssa-books`,
+`--ssa-prefill-budget`, `--ssa-decode-budget`, `--ssa-refresh`,
+`--ssa-wide`, and `--ssa-balanced`. Explicit SSA CLI mode defaults
+to 2048 wide, max-dot, refresh16, unlike the research diagnostic defaults.
+F16 KV, a 32-aligned capacity and non-speculative generation are required.
+No normal dense dispatch changes. The single-request API still does not
+support snapshot/restore, graph capture, scheduler sessions or prefix
+cache reuse. The actual 35B CLI smoke generated "Paris, a city renowned
+for its iconic" for a short completion prompt. Go tests/vet and HIP
+regressions passed. The optional partial-codebook activation rollback
+test is included in the new repeated A/B job.
+
+```sh
+go build -tags hip -o /tmp/yuuka-ssa ./cmd/yuuka
+/tmp/yuuka-ssa run --backend hip --ctx 32768 --model /path/model.gguf \
+  --ssa-books /path/books --ssa-prefill-budget 2048 \
+  --ssa-decode-budget 4096 --prompt 'The capital of France is'
+```
+
+The research test environment accepts `YUUKA_SSA_LAYER_BUDGETS` and
+`YUUKA_SSA_LAYER_DECODE_BUDGETS`, comma-separated zero-based layer:budget
+pairs. `YUUKA_SSA_VALIDATE_FAILURE=1` attempts activation with a partial
+book directory before enabling the valid books.
+
+## Independent llama.cpp same-token reference
+
+Built public pinned revision b1b770d90d94cad9e9ea5b993bdbc383a522fb28
+from archive SHA256
+ae8556670b17c25931cd39eb7c95617650eaf6091bbcff206750583ddde1acb4
+on aia1 using GGML_HIP=ON, AMDGPU_TARGETS=gfx1151. No changes to the
+other user's llama.cpp installation or serving process. The reference
+driver consumes exactly the Go-tokenized WikiText token IDs (297054
+little-endian int32 IDs, SHA256
+b0765fc731784d40d50e0396cac5f14b3f6f7892453f7495e99dcbddbdc2aef3).
+Same GGUF, GPU, F16 KV, 512-token logical/physical batch, logits copied
+at every 512-token boundary, 64 forced continuation tokens, all 41
+model layers GPU-offloaded. Reference Flash Attention enabled. Model
+loading and context setup excluded from timing; logits copy included.
+
+| Context | llama pp tok/s | llama tg tok/s | llama pp CE | SSA pp tok/s (prior run) | SSA tg tok/s (prior run) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 8192 | 1310.749 | 52.973 | 2.153086 | not yet matched | not yet matched |
+| 32768 | 922.660 | 53.323 | 1.342242 | 1332.364 | 58.797 |
+| 65536 | 658.259 | 45.812 | 1.492121 | 1333.085 | 57.872 |
+
+The first reference results give approximately 1.44x/2.03x prefill
+and 1.10x/1.26x decode at 32K/64K against the prior 2048-wide max-dot
+SSA runs, but different measurement rounds and approximate attention
+mean this is not a repeated quality-matched performance result.
+Llama and Yuuka also differ in their dense numerical behavior.
+Matched serial repeat runs are separate ongoing experiments.
+
+```sh
+# Export IDs without GPU execution.
+YUUKA_TRACE_MODEL=/path/model.gguf YUUKA_TRACE_PROMPT=/path/text.txt \
+YUUKA_SSA_IDS=/tmp/tokens.i32 go test -tags hip ./engine/gpu \
+  -run '^TestSSAExportReferenceTokens$' -v
+# Use the pinned llama.cpp source and its HIP build.
+REF=/path/to/llama.cpp
+LIB=$REF/build/bin
+g++ -O3 -std=c++17 -I"$REF/include" -I"$REF/ggml/include" \
+  bench/hip/ssa_llama_reference.cpp -L"$LIB" -Wl,-rpath,"$LIB" \
+  -lllama -o /tmp/ssa_llama_reference
+LD_LIBRARY_PATH="$LIB:${LD_LIBRARY_PATH:-}" /tmp/ssa_llama_reference \
+  /path/model.gguf /tmp/tokens.i32 64 8192 32768 65536 32768
+```

@@ -102,22 +102,13 @@ func TestGPURealSSARetrieval(t *testing.T) {
 				t.Fatal(err)
 			}
 			if sparse {
-				if err := enableSSAPrefill(rt.session, books); err != nil {
-					t.Fatal(err)
-				}
-				plan, err := rt.model.buildDecodePlan(rt.session, false)
+				opts, err := ssaTestOptions(books)
 				if err != nil {
 					t.Fatal(err)
 				}
-				_ = rt.session.plan.Close()
-				rt.session.plan = plan
-				rt.session.ssaDecodeTile = -1
-				reuse, err := rt.model.buildDecodePlanSSA(rt.session, false, true)
-				if err != nil {
+				if err := rt.EnableSSA(opts); err != nil {
 					t.Fatal(err)
 				}
-				rt.session.ssaReusePlan = reuse
-				rt.session.graphEnabled = false
 			}
 			correct := 0
 			for _, e := range examples {

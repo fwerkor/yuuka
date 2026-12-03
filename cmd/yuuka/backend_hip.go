@@ -26,5 +26,11 @@ func newHIPRuntime(l *loadedModel, capacity int, format qwen35.KVFormat, chunk c
 	if err := runtime.SetPrefillChunk(rows); err != nil {
 		return nil, errors.Join(err, runtime.Close())
 	}
+	if chunk.ssa != nil {
+		v := chunk.ssa
+		if err := runtime.EnableSSA(gpu.SSAOptions{Books: v.books, PrefillBudget: v.pp, DecodeBudget: v.tg, Refresh: v.refresh, Wide: v.wide, Balanced: v.balanced}); err != nil {
+			return nil, errors.Join(err, runtime.Close())
+		}
+	}
 	return runtime, nil
 }

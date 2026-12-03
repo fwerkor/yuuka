@@ -409,7 +409,7 @@ func (m *Model) addFullAttention(plan *hip.Plan, s *Session, layerIndex int, att
 	}
 	scale := float32(1.0 / math.Sqrt(float64(headDim)))
 	if scratch, ok := s.ssaPrefill[layerIndex]; ok {
-		if err := plan.AddAttentionPrefillSSA(m.act.q, m.poolK[layerIndex], m.poolV[layerIndex], m.act.attn, s.tableBuf, scratch, 1, s.capacity, m.blockSize, scale, reuse, s.ssaDecodeBudget, s.ssaWide, s.ssaBalanced); err != nil {
+		if err := plan.AddAttentionPrefillSSA(m.act.q, m.poolK[layerIndex], m.poolV[layerIndex], m.act.attn, s.tableBuf, scratch, 1, s.capacity, m.blockSize, scale, reuse, s.ssaLayerBudget(layerIndex, true), s.ssaWide, s.ssaBalanced); err != nil {
 			return err
 		}
 	} else if err := plan.AddAttentionPagedFormatAt(m.act.q, m.poolK[layerIndex], m.poolV[layerIndex],
@@ -943,7 +943,7 @@ func (m *Model) addPrefillFullAttention(plan *hip.Plan, s *Session, layerIndex i
 		!hip.PrefillAttentionMMA(cfg.HeadCount, cfg.KVHeadCount, int(headDim),
 			int(rows), s.position, m.kvType)
 	if scratch, ok := s.ssaPrefill[layerIndex]; ok {
-		if err := plan.AddAttentionPrefillSSA(p.q, m.poolK[layerIndex], m.poolV[layerIndex], p.attn, s.tableBuf, scratch, int(rows), s.capacity, m.blockSize, scale, false, s.ssaBudget, s.ssaWide, s.ssaBalanced); err != nil {
+		if err := plan.AddAttentionPrefillSSA(p.q, m.poolK[layerIndex], m.poolV[layerIndex], p.attn, s.tableBuf, scratch, int(rows), s.capacity, m.blockSize, scale, false, s.ssaLayerBudget(layerIndex, false), s.ssaWide, s.ssaBalanced); err != nil {
 			return err
 		}
 	} else if useBlas {

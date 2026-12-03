@@ -35,21 +35,22 @@ type Session struct {
 	conv     []*hip.Buffer
 	recState []*hip.Buffer
 
-	plan                      *hip.Plan
-	tracePlan                 *hip.Plan
-	traceBufs                 []*hip.Buffer
-	attentionTrace            map[int]attentionTraceBuffers
-	ssaPrefill                map[int][9]*hip.Buffer
-	ssaBudget                 int
-	ssaDecodeBudget           int
-	ssaRefresh                int
-	ssaBalanced               bool
-	ssaWide                   bool
-	ssaFailed                 bool
-	ssaReusePlan              *hip.Plan
-	ssaDecodeTile             int
-	ssaAdapters               map[string]ssaAdapter
-	ssaLoRAHidden, ssaLoRAOut *hip.Buffer
+	plan                            *hip.Plan
+	tracePlan                       *hip.Plan
+	traceBufs                       []*hip.Buffer
+	attentionTrace                  map[int]attentionTraceBuffers
+	ssaPrefill                      map[int][9]*hip.Buffer
+	ssaBudget                       int
+	ssaDecodeBudget                 int
+	ssaRefresh                      int
+	ssaBalanced                     bool
+	ssaWide                         bool
+	ssaLayerPrefill, ssaLayerDecode map[int]int
+	ssaFailed                       bool
+	ssaReusePlan                    *hip.Plan
+	ssaDecodeTile                   int
+	ssaAdapters                     map[string]ssaAdapter
+	ssaLoRAHidden, ssaLoRAOut       *hip.Buffer
 
 	prefillPlans map[int]*hip.Plan
 	prefillGen   int64

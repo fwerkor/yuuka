@@ -20,74 +20,36 @@ import (
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
-// enableSSAPrefill is test-only: fresh sessions, no restore or scheduler
-// use. Each dense layer owns its own index and book buffers.
-func enableSSAPrefill(s *Session, dir string) error {
-	cfg := s.model.config
-	if s.position != 0 || len(s.prefillPlans) != 0 || s.ssaPrefill != nil || s.capacity%32 != 0 ||
-		cfg.HeadCount != 16 || cfg.KVHeadCount != 2 || cfg.HeadDim != 256 || s.model.kvType != tensor.F16 || s.capacity > 262144 {
-		return fmt.Errorf("incompatible SSA diagnostic geometry")
-	}
-	s.ssaBudget = 1024
-	if v := os.Getenv("YUUKA_SSA_BUDGET"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || (n != 1024 && n != 2048 && n != 4096) {
-			return fmt.Errorf("invalid SSA budget %q", v)
-		}
-		s.ssaBudget = n
-	}
-	s.ssaWide = os.Getenv("YUUKA_SSA_WIDE") == "1"
-	s.ssaBalanced = os.Getenv("YUUKA_SSA_BALANCED") == "1"
-	s.ssaDecodeBudget = s.ssaBudget
-	if v := os.Getenv("YUUKA_SSA_DECODE_BUDGET"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || (n != 1024 && n != 2048 && n != 4096) {
-			return fmt.Errorf("invalid SSA decode budget %q", v)
-		}
-		s.ssaDecodeBudget = n
-	}
-	s.ssaRefresh = 16
-	if v := os.Getenv("YUUKA_SSA_REFRESH"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 || n > 16 || 16%n != 0 {
-			return fmt.Errorf("invalid SSA refresh %q", v)
-		}
-		s.ssaRefresh = n
-	}
-	budget := uint64(max(s.ssaBudget, s.ssaDecodeBudget))
-	blocks := uint64(s.capacity / 32)
-	lists := uint64((s.model.prefillRows + 15) / 16 * 4)
-	entries := uint64(256)
-	sizes := [9]uint64{entries * 256 * 4, entries * 256 * 4, 2 * blocks * 256 * 4, 4 * blocks * 4, entries * blocks * 4, entries * 4, lists * (budget / 16) * 4, lists * 4, 16 * (budget / 128) * 258 * 4}
-	s.ssaPrefill = make(map[int][9]*hip.Buffer)
-	for layer := 0; layer < cfg.BlockCount; layer++ {
-		if cfg.IsRecurrent(layer) {
-			continue
-		}
-		var scratch [9]*hip.Buffer
-		for i, n := range sizes {
-			b, err := s.model.device.Alloc(n)
+// enableSSAPrefill reads research-only environment switches. Runtime users
+// configure SSA explicitly through SSAOptions instead.
+func ssaTestOptions(dir string) (SSAOptions, error) {
+	opts := SSAOptions{Books: dir, PrefillBudget: 1024, Refresh: 16, Wide: os.Getenv("YUUKA_SSA_WIDE") == "1", Balanced: os.Getenv("YUUKA_SSA_BALANCED") == "1"}
+	for _, setting := range []struct {
+		name string
+		dest *int
+	}{
+		{"YUUKA_SSA_BUDGET", &opts.PrefillBudget},
+		{"YUUKA_SSA_DECODE_BUDGET", &opts.DecodeBudget},
+		{"YUUKA_SSA_REFRESH", &opts.Refresh},
+	} {
+		if v := os.Getenv(setting.name); v != "" {
+			n, err := strconv.Atoi(v)
 			if err != nil {
-				return err
+				return opts, fmt.Errorf("invalid %s: %w", setting.name, err)
 			}
-			scratch[i] = b
-			s.ssaPrefill[layer] = scratch
-			if i < 2 {
-				name := []string{"unit", "raw"}[i]
-				data, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("%03d-%s.f32", layer, name)))
-				if err != nil {
-					return err
-				}
-				if uint64(len(data)) != n {
-					return fmt.Errorf("invalid %s codebook length", name)
-				}
-				if err := s.model.device.Upload(b, data); err != nil {
-					return err
-				}
-			}
+			*setting.dest = n
 		}
 	}
-	return nil
+	var err error
+	opts.LayerPrefill, err = parseLayerBudgets(os.Getenv("YUUKA_SSA_LAYER_BUDGETS"))
+	if err != nil {
+		return opts, err
+	}
+	opts.LayerDecode, err = parseLayerBudgets(os.Getenv("YUUKA_SSA_LAYER_DECODE_BUDGETS"))
+	if err != nil {
+		return opts, err
+	}
+	return opts, nil
 }
 
 // enableSSAAdapter loads only the experimental sidecar; it does not alter
@@ -244,29 +206,63 @@ func TestGPURealSSAPrefill(t *testing.T) {
 			if adapter != "" {
 				selectedBooks = adapter
 			}
-			if err := enableSSAPrefill(rt.session, selectedBooks); err != nil {
-				t.Fatal(err)
-			}
-			if adapter != "" {
-				if err := enableSSAAdapter(rt.session, adapter); err != nil {
-					t.Fatal(err)
-				}
-			}
-			plan, err := rt.model.buildDecodePlan(rt.session, false)
+			opts, err := ssaTestOptions(selectedBooks)
 			if err != nil {
 				t.Fatal(err)
 			}
-			_ = rt.session.plan.Close()
-			rt.session.plan = plan
-			rt.session.ssaDecodeTile = -1
-			if os.Getenv("YUUKA_SSA_NO_REUSE") == "" {
-				reuse, err := rt.model.buildDecodePlanSSA(rt.session, false, true)
+			if adapter == "" && os.Getenv("YUUKA_SSA_NO_REUSE") == "" {
+				if os.Getenv("YUUKA_SSA_VALIDATE_FAILURE") == "1" {
+					// Fail after allocating the first full-attention layer,
+					// then activate the valid configuration on the same runtime.
+					partial := t.TempDir()
+					for _, name := range []string{"003-unit.f32", "003-raw.f32"} {
+						data, err := os.ReadFile(filepath.Join(opts.Books, name))
+						if err != nil {
+							t.Fatal(err)
+						}
+						if err := os.WriteFile(filepath.Join(partial, name), data, 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+					bad := opts
+					bad.Books = partial
+					old := rt.session.plan
+					if err := rt.EnableSSA(bad); err == nil || rt.session.ssaPrefill != nil || rt.session.plan != old {
+						t.Fatal("failed SSA activation modified the dense runtime")
+					}
+					t.Log("partial SSA activation rollback passed")
+				}
+				if err := rt.EnableSSA(opts); err != nil {
+					t.Fatal(err)
+				}
+				if err := rt.SetPrefillChunk(256); err == nil {
+					t.Fatal("changed SSA chunk after activation")
+				}
+			} else {
+				if err := rt.session.allocateSSA(opts); err != nil {
+					t.Fatal(err)
+				}
+				if adapter != "" {
+					if err := enableSSAAdapter(rt.session, adapter); err != nil {
+						t.Fatal(err)
+					}
+				}
+				plan, err := rt.model.buildDecodePlan(rt.session, false)
 				if err != nil {
 					t.Fatal(err)
 				}
-				rt.session.ssaReusePlan = reuse
+				_ = rt.session.plan.Close()
+				rt.session.plan = plan
+				rt.session.ssaDecodeTile = -1
+				if os.Getenv("YUUKA_SSA_NO_REUSE") == "" {
+					reuse, err := rt.model.buildDecodePlanSSA(rt.session, false, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					rt.session.ssaReusePlan = reuse
+				}
+				rt.session.graphEnabled = false
 			}
-			rt.session.graphEnabled = false
 		} else {
 			// Disable query cropping for equal full-layer work.
 			rt.session.attentionTrace = map[int]attentionTraceBuffers{}
