@@ -35,9 +35,10 @@ type Session struct {
 	conv     []*hip.Buffer
 	recState []*hip.Buffer
 
-	plan      *hip.Plan
-	tracePlan *hip.Plan
-	traceBufs []*hip.Buffer
+	plan           *hip.Plan
+	tracePlan      *hip.Plan
+	traceBufs      []*hip.Buffer
+	attentionTrace map[int]attentionTraceBuffers
 
 	prefillPlans map[int]*hip.Plan
 	prefillGen   int64
@@ -625,6 +626,13 @@ func (s *Session) Close() error {
 		_ = plan.Close()
 	}
 	s.prefillPlans = nil
+	for _, buffers := range s.attentionTrace {
+		for _, buf := range []*hip.Buffer{buffers.q, buffers.k, buffers.v} {
+			if buf != nil {
+				_ = buf.Close()
+			}
+		}
+	}
 	for i := len(s.traceBufs) - 1; i >= 0; i-- {
 		if s.traceBufs[i] != nil {
 			_ = s.traceBufs[i].Close()

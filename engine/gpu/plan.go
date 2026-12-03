@@ -692,7 +692,7 @@ func (m *Model) buildPrefillPlan(s *Session, rows int, outputMode prefillOutput)
 	p := &m.prefill
 	rows64 := int64(rows)
 	lastOff := uint64(rows-1) * uint64(cfg.HiddenSize) * 4
-	crop := outputMode == prefillLastLogit && cfg.BlockCount > 0 && !cfg.IsRecurrent(cfg.BlockCount-1)
+	crop := s.attentionTrace == nil && outputMode == prefillLastLogit && cfg.BlockCount > 0 && !cfg.IsRecurrent(cfg.BlockCount-1)
 	embedding, err := m.weight("token_embd.weight")
 	if err != nil {
 		return nil, err
@@ -885,6 +885,17 @@ func (m *Model) addPrefillFullAttention(plan *hip.Plan, s *Session, layerIndex i
 	if err := plan.AddRoPEBatchOffsetAt(p.q, 0, int(queryRows), cfg.HeadCount, int(2*headDim),
 		int(headDim), cfg.RoPEDim, float32(cfg.RoPEFreqBase), qDim, displacement); err != nil {
 		return err
+	}
+	if trace, ok := s.attentionTrace[layerIndex]; ok {
+		if err := plan.AddCopyAt(trace.q, 0, p.q, uint64(queryRows-1)*uint64(qDim)*4, qDim); err != nil {
+			return err
+		}
+		if err := plan.AddCopyAt(trace.k, 0, p.k, 0, rows*kvDim); err != nil {
+			return err
+		}
+		if err := plan.AddCopyAt(trace.v, 0, p.v, 0, rows*kvDim); err != nil {
+			return err
+		}
 	}
 	scale := float32(1.0 / math.Sqrt(float64(headDim)))
 	// The rocBLAS path only runs where the FP16 MMA kernel does not cover the
