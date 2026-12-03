@@ -77,3 +77,79 @@ prefill to attention (15.6%). Even free attention would imply only about
 1.185x profiled speedup at that length with everything else unchanged.
 Qwen3.8 Flash Next already has a learned QSA indexer and must be evaluated
 separately; replacing it would alter the model's routing semantics.
+
+## Second study: semantic blocks and real-model traces
+
+`analyze_trace.py` compares three shared-GQA selectors: contiguous min/max
+(Quest-inspired), contiguous centroids, and a balanced projection partition of
+semantic keys. Semantic blocks may contain nonconsecutive positions. It also
+reports the per-head oracle top-token mass at the same exact token count, the
+coordinate-bound estimate of retained mass, and an experimental correction that
+represents unselected blocks by count-weighted mean K/V. The correction is exact
+for identical keys within a block, but otherwise approximate. None of these
+selectors changes inference dispatch. The flat centroid scan is not genuinely
+subquadratic with a fixed block size; an asymptotically useful design needs
+larger blocks as the prefix grows or a bounded/incremental search. Causal index
+construction, packing/reuse of noncontiguous KV, and grouped GPU execution must
+all be measured. See also [Coarse Semantic Blocks for Efficient Training-Free
+Sparse Attention](https://arxiv.org/abs/2611.04313) (2026), a promising study on
+Qwen3.5 hybrid models; this experiment is not its reproduction.
+
+```sh
+# NumPy required for the second study; no new Go or runtime dependencies.
+cd bench/sparse-attention
+python -m unittest -v
+OPENBLAS_NUM_THREADS=2 python analyze_trace.py --synthetic --lengths 2048 8192 32768 --budgets 512 1024 2048 --page 128
+```
+
+On aia1 (gfx1151 host, Python 3.13, NumPy 2.5.5, seed 7), 9 Python tests pass.
+Synthetic comparison with exact-token budget 1024, page 128, four query heads,
+128 recent tokens plus four sinks. The semantic case deliberately scatters
+similar keys across positions; it is a controlled stress case, not model data.
+
+| Case | Tokens | Quest mass | Contiguous centroid mass | Semantic mass | Semantic oracle mass | Semantic correction rel. L2 error |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Diffuse | 8192 | 12.2% | 13.2% | 14.8% | 45.8% | 0.791 |
+| Semantic | 8192 | 13.1% | 16.0% | ~100% | ~100% | ~0 |
+| Diffuse | 32768 | 3.3% | 3.4% | 4.1% | 17.4% | 0.792 |
+| Semantic | 32768 | 3.7% | 4.8% | 53.0% | 66.8% | 0.268 |
+
+The coordinate upper bounds are extremely loose for diffuse heads; an exact
+mass guarantee would rarely allow pruning in this experiment. Correction
+reduces relative output error in diffuse cases but does not make it negligible.
+The measured proxy score count is only about 13% (8K) and 4% (32K), excluding
+index construction, exact baseline evaluation, packing and actual HIP cost.
+Do not claim equivalent model quality or wall-clock speedup from these data.
+
+### Capture real activations
+
+The opt-in HIP diagnostic test copies the final post-RoPE query row and all
+new K/V rows per chunk from every dense layer. It writes little-endian float32
+files and metadata only after a complete capture. The default plans are
+unchanged; the diagnostic disables last-layer query cropping to observe the
+entire requested prefix. K/V are captured before conversion to F16; the offline
+analyzer rounds them to F16 to approximate the runtime KV representation. It
+does not replicate all kernel rounding or output gating, and only one query
+position per chunk is sampled. No raw activations or weights are committed.
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_HIP_ARCHITECTURES=gfx1151
+cmake --build build -j4
+go test -c -tags hip -o /tmp/yuuka-gpu.test ./engine/gpu
+LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}" /tmp/yuuka-gpu.test -test.v -test.run '^TestTinyGPUAttentionTrace$'
+# Use a new directory, sufficient disk/memory, and an idle GPU.
+YUUKA_TRACE_MODEL=/path/model.gguf YUUKA_TRACE_PROMPT=/path/prompt.txt \
+  YUUKA_TRACE_DIR=/path/new-trace YUUKA_TRACE_TOKENS=32768 \
+  LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}" /tmp/yuuka-gpu.test \
+  -test.v -test.run '^TestGPUExportAttentionTrace$' -test.timeout=30m
+OPENBLAS_NUM_THREADS=2 python bench/sparse-attention/analyze_trace.py \
+  --trace /path/new-trace --lengths 2048 8192 32768 --budgets 512 1024 2048 4096
+```
+
+On aia1, ROCm HIP 7.16.26385 and Go 1.24.4: HIP shared library build, HIP
+Go test compilation, `go vet -tags hip ./engine/gpu`, `go vet ./...`,
+`go test ./...`, `go test -race ./...`, `TestTinyGPUChunkedPrefillMatchesCPU`
+and `TestTinyGPUAttentionTrace` passed. The latter executes multiple chunks,
+validates nonzero finite capture buffers, and compares the next decode logits
+against an uninstrumented session. The real Qwen3.6 GGUF download and gated
+capture were initiated; full-model results were not yet available at commit.
