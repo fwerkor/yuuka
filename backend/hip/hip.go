@@ -2132,9 +2132,9 @@ func (p *Plan) addAttentionPrefillPaged(q *Buffer, qOff uint64, kPool, vPool, ou
 		kvHeads, heads, headDim, kvDim, rows, capacity, blockSize, scale, dtype, 0, dense, false)
 }
 
-// AddAttentionPrefillSSA appends the experimental aligned Qwen3.6 route.
-func (p *Plan) AddAttentionPrefillSSA(q, k, v, out, table *Buffer, scratch [8]*Buffer, rows, capacity, page int, scale float32) error {
-	if rows <= 0 || rows%32 != 0 || capacity < rows || capacity%32 != 0 || capacity > 262144 || page <= 0 {
+// AddAttentionPrefillSSA appends the experimental Qwen3.6 route.
+func (p *Plan) AddAttentionPrefillSSA(q, k, v, out, table *Buffer, scratch [9]*Buffer, rows, capacity, page int, scale float32, reuse bool) error {
+	if rows <= 0 || capacity < rows || capacity%32 != 0 || capacity > 262144 || page <= 0 {
 		return errors.New("hip: invalid SSA prefill geometry")
 	}
 	if err := p.check(q, k, v, out, table); err != nil {
@@ -2144,6 +2144,12 @@ func (p *Plan) AddAttentionPrefillSSA(q, k, v, out, table *Buffer, scratch [8]*B
 		return err
 	}
 	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION_PREFILL_PAGED, flags: C.YUUKA_OP_FLAG_PREFILL_SSA}
+	if reuse {
+		if rows != 1 {
+			return fmt.Errorf("SSA reuse requires a single row")
+		}
+		op.flags |= C.YUUKA_OP_FLAG_SSA_REUSE
+	}
 	op.buf[0] = q.ptr
 	op.buf[1] = k.ptr
 	op.buf[2] = v.ptr

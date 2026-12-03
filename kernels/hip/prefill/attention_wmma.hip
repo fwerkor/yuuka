@@ -609,33 +609,43 @@ hipError_t launch_attention_prefill_sparse_wmma_f32(
     return hipErrorInvalidValue;
 }
 
-// Experimental aligned prefill only. All buffers belong to the same session
+// Experimental causal prefill/decode. All buffers belong to the same session
 // and layer. At position zero, reset the posting sizes before appending.
 hipError_t launch_attention_prefill_ssa_f32(
     float *out, const float *q, const void *k_pool, const void *v_pool,
     const int32_t *block_table, int page, int capacity, int rows, int position,
     float scale, const float *unit, const float *raw, float *means,
     int32_t *codes, int32_t *posts, int32_t *sizes, int32_t *selection,
-    int32_t *counts, hipStream_t stream) {
+    int32_t *counts, float *decode_partial, bool reuse, hipStream_t stream) {
     using namespace ssa_probe;
     constexpr int heads=16, kv_heads=2;
-    if (position<0 || rows<=0 || position%Block || rows%Block ||
-        capacity%Block || position>capacity-rows) return hipErrorInvalidValue;
-    const int blocks=capacity/Block, start=position/Block, count=rows/Block;
+    if (position<0 || rows<=0 ||
+        capacity%Block || position>capacity-rows ||
+        (reuse && (rows!=1 || position%Tile==0))) return hipErrorInvalidValue;
+    const int blocks=capacity/Block, start=position/Block, count=(position+rows)/Block-start;
     if(position==0) {
         const hipError_t status=hipMemsetAsync(sizes,0,kv_heads*Tables*Buckets*sizeof(int32_t),stream);
         if(status!=hipSuccess)return status;
     }
-    summarize<<<dim3(count,kv_heads),HD,0,stream>>>(
-        static_cast<const __half *>(k_pool),block_table,page,means,blocks,start,count,kv_heads);
-    hipError_t status=hipGetLastError();if(status!=hipSuccess)return status;
-    assign<<<dim3(count,kv_heads,Tables),Threads,0,stream>>>(means,unit,codes,blocks,start,count);
-    status=hipGetLastError();if(status!=hipSuccess)return status;
-    append_postings<<<dim3(1,kv_heads,Tables),Buckets,0,stream>>>(codes,posts,sizes,blocks,start,count);
-    status=hipGetLastError();if(status!=hipSuccess)return status;
-    select<<<dim3(heads/4,(rows+Tile-1)/Tile),Threads,0,stream>>>(q,means,raw,posts,sizes,
-        blocks,heads,kv_heads,rows,position,selection,counts);
-    status=hipGetLastError();if(status!=hipSuccess)return status;
+    // A block becomes indexable only after its final key has been written.
+    // A partial block from the preceding call is summarized when completed.
+    hipError_t status=hipSuccess;
+    if(count>0) {
+        summarize<<<dim3(count,kv_heads),HD,0,stream>>>(
+            static_cast<const __half *>(k_pool),block_table,page,means,blocks,start,count,kv_heads);
+        status=hipGetLastError();if(status!=hipSuccess)return status;
+        assign<<<dim3(count,kv_heads,Tables),Threads,0,stream>>>(means,unit,codes,blocks,start,count);
+        status=hipGetLastError();if(status!=hipSuccess)return status;
+        append_postings<<<dim3(1,kv_heads,Tables),Buckets,0,stream>>>(codes,posts,sizes,blocks,start,count);
+        status=hipGetLastError();if(status!=hipSuccess)return status;
+    }
+    if(!reuse) {
+        select<<<dim3(heads/4,(rows+Tile-1)/Tile),Threads,0,stream>>>(q,means,raw,posts,sizes,
+            blocks,heads,kv_heads,rows,position,selection,counts);
+        status=hipGetLastError();if(status!=hipSuccess)return status;
+    }
+    if(rows==1)return launch_ssa_decode_f32(out,q,k_pool,v_pool,block_table,page,
+        position,scale,selection,counts,decode_partial,stream);
     return launch_attention_prefill_sparse_wmma_f32(out,q,k_pool,v_pool,block_table,page,
         kv_heads,heads,rows,position,scale,selection,Stride,counts,stream);
 }

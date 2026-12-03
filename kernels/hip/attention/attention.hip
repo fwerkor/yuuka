@@ -335,12 +335,13 @@ __device__ __forceinline__ void load_value_pair(const void * pool, uint32_t dtyp
 // once per query head. The partial results are merged by
 // attention_flash_combine. kSubgroups defaults to one; the measured two-subgroup
 // variant reduced live accumulators but doubled K/V traffic and is not shipped.
-template <int kGroup, int kVecBlocks, bool kDense, int kSubgroups = 1>
+template <int kGroup, int kVecBlocks, bool kDense, int kSubgroups = 1, bool Sparse = false>
 __global__ void attention_paged_flash_kernel(
     const float * q, const void * k_pool, const void * v_pool, float * partials,
     const int32_t * block_table, const int32_t * dynamic, int block_size,
     int heads, int head_dim, int kv_dim, int position, int ntiles, int tile_length,
-    float scale, uint32_t dtype) {
+    float scale, uint32_t dtype, const int32_t *selected = nullptr,
+    const int32_t *counts = nullptr) {
     constexpr int kHeads = kGroup / kSubgroups;
     static_assert(kGroup % kSubgroups == 0, "subgroup must divide the group");
     const int kvh = blockIdx.x / kSubgroups;
@@ -351,7 +352,12 @@ __global__ void attention_paged_flash_kernel(
     const int lane = tid % 32;
     const int warp = tid / 32;
     const int nwarps = blockDim.x / 32;
-    const int length = (dynamic != nullptr ? dynamic[1] : position) + 1;
+    const int length = Sparse ? (counts[blockIdx.x]-1)*16+position%16+1
+                              : (dynamic != nullptr ? dynamic[1] : position) + 1;
+    auto logical_position=[&](int p){
+        if constexpr (Sparse) return selected[blockIdx.x*64+p/16]*16+p%16;
+        else return p;
+    };
     const int start = tile * tile_length;
     // A captured graph launches its original tile extent; a tile that is dead
     // at the replayed position returns uniformly before any barrier or K/V read.
@@ -411,7 +417,7 @@ __global__ void attention_paged_flash_kernel(
     // tile too.
     for (int p = start + warp; p < start + valid; p += nwarps) {
         float kreg[4 * kVecBlocks];
-        const int64_t row = paged_row(block_table, block_size, p);
+        const int64_t row = paged_row(block_table, block_size, logical_position(p));
         load_key_span<kVecBlocks>(k_pool, dtype, row, kvh * head_dim, head_dim,
                                   kv_dim, lane, kreg);
         #pragma unroll
@@ -471,7 +477,7 @@ __global__ void attention_paged_flash_kernel(
         const int col = kvh * head_dim + tid * 2;
         #pragma unroll 4
         for (int i = 0; i < valid; ++i) {
-            const int64_t row = paged_row(block_table, block_size, start + i);
+            const int64_t row = paged_row(block_table, block_size, logical_position(start+i));
             float value[2];
             load_value_pair(v_pool, dtype, row, col, kv_dim, value);
             float weight[kHeads];
@@ -506,16 +512,17 @@ __global__ void attention_paged_flash_kernel(
 
 // attention_flash_combine merges the per-tile online-softmax partials with the
 // log-sum-exp rescaling and applies the output gate for a gated query row.
-template <bool kDense>
+template <bool kDense, bool Sparse = false>
 __global__ void attention_flash_combine_kernel(
     float * out, const float * partials, const int32_t * dynamic, const float * q,
-    int heads, int head_dim, int ntiles, int position, int tile, int splits) {
+    int heads, int head_dim, int ntiles, int position, int tile, int splits, const int32_t *counts = nullptr) {
     const int head = blockIdx.x / splits;
     const int split = blockIdx.x % splits;
     const int dim = split * 64 + static_cast<int>(threadIdx.x);
     const bool active = head < heads && dim < head_dim;
     // An empty tile is still launched, so the merge stops at the last live tile.
-    const int length = (dynamic != nullptr ? dynamic[1] : position) + 1;
+    const int length = Sparse ? (counts[head/4]-1)*16+position%16+1
+                              : (dynamic != nullptr ? dynamic[1] : position) + 1;
     const int live = min(ntiles, (length + tile - 1) / tile);
     const float * stats = partials + heads * ntiles * head_dim + head * ntiles * 2;
     const float * part = partials + head * ntiles * head_dim;
@@ -558,6 +565,25 @@ __global__ void attention_flash_combine_kernel(
 } // namespace
 
 namespace yuuka {
+
+// Four-head groups share the selected list; use the normal split-key
+// reduction with a fixed maximum of eight 128-key partitions.
+hipError_t launch_ssa_decode_f32(float *out,const float *q,
+    const void *k,const void *v,const int32_t *page,int page_size,int position,
+    float scale,const int32_t *selected,const int32_t *counts,float *partial,
+    hipStream_t stream) {
+    constexpr int heads=16,hd=256,tile=128,ntiles=8,threads=128;
+    constexpr size_t shared=(2*tile*4+2*4)*sizeof(float);
+    attention_paged_flash_kernel<8,2,false,2,true>
+        <<<dim3(4,ntiles),threads,shared,stream>>>(q,k,v,partial,page,nullptr,
+            page_size,heads,hd,512,position,ntiles,tile,scale,YUUKA_DTYPE_F16,
+            selected,counts);
+    hipError_t status=hipGetLastError();if(status!=hipSuccess)return status;
+    attention_flash_combine_kernel<false,true>
+        <<<heads*4,64,0,stream>>>(out,partial,nullptr,q,heads,hd,ntiles,
+            position,tile,4,counts);
+    return hipGetLastError();
+}
 
 namespace {
 

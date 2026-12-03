@@ -166,9 +166,10 @@ typedef enum yuuka_op_code {
 #define YUUKA_OP_FLAG_PREFILL_SPLIT_1 0x08u
 #define YUUKA_OP_FLAG_PREFILL_SPLIT_2 0x10u
 #define YUUKA_OP_FLAG_PREFILL_SPLIT_4 0x18u
-/* Experimental SSA prefill: buffers 7..14 hold unit/raw codebooks, means,
- * codes, postings, counts, selected tiles and selected counts. */
+/* Experimental SSA attention: buffers 7..15 hold unit/raw codebooks, means,
+ * codes, postings, counts, selected tiles/counts and decode partials. */
 #define YUUKA_OP_FLAG_PREFILL_SSA 0x20u
+#define YUUKA_OP_FLAG_SSA_REUSE 0x40u
 
 /* GEMM implementation selection carried in yuuka_op.u[1]. AUTO uses the
  * compiled default for the dtype. BLAS is the rocBLAS route and requires FP16

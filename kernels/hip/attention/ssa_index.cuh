@@ -170,7 +170,7 @@ __global__ void select(const float *q,const float *mean,const float *raw,
         // Sink first. Remote blocks are sorted before local ones; first tile
         // is always visible, preventing an all-masked softmax initialization.
         if(first>0)emit(0);
-        int max_remote=Exact-(current-first+1)-(first>0);
+        int max_remote=Exact-(last/Block-first+1)-(first>0);
         int remote=0;
         while(remote<max_remote&&score[remote]!=-INFINITY)++remote;
         for(int i=1;i<remote;++i){
@@ -179,7 +179,7 @@ __global__ void select(const float *q,const float *mean,const float *raw,
             ids[j]=value;
         }
         for(int i=0;i<remote;++i)emit(ids[i]);
-        for(int b=first;b<=current;++b)emit(b);
+        for(int b=first;b<=last/Block;++b)emit(b);
         counts[dest]=used;
     }
 }

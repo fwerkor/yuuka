@@ -35,12 +35,16 @@ type Session struct {
 	conv     []*hip.Buffer
 	recState []*hip.Buffer
 
-	plan           *hip.Plan
-	tracePlan      *hip.Plan
-	traceBufs      []*hip.Buffer
-	attentionTrace map[int]attentionTraceBuffers
-	ssaPrefill     map[int][8]*hip.Buffer
-	ssaFailed      bool
+	plan                      *hip.Plan
+	tracePlan                 *hip.Plan
+	traceBufs                 []*hip.Buffer
+	attentionTrace            map[int]attentionTraceBuffers
+	ssaPrefill                map[int][9]*hip.Buffer
+	ssaFailed                 bool
+	ssaReusePlan              *hip.Plan
+	ssaDecodeTile             int
+	ssaAdapters               map[string]ssaAdapter
+	ssaLoRAHidden, ssaLoRAOut *hip.Buffer
 
 	prefillPlans map[int]*hip.Plan
 	prefillGen   int64
@@ -199,9 +203,7 @@ func (s *Session) Prefill(tokens []int32, final bool) ([]float32, error) {
 	if s != nil && s.ssaPrefill != nil && s.ssaFailed {
 		return nil, fmt.Errorf("gpu: reset required after SSA execution failure")
 	}
-	if s != nil && s.ssaPrefill != nil && (s.position%32 != 0 || len(tokens)%32 != 0 || s.model.prefillRows%32 != 0) {
-		return nil, fmt.Errorf("gpu: experimental SSA requires aligned prefill")
-	}
+
 	if s == nil || s.closed {
 		return nil, fmt.Errorf("gpu: session is closed")
 	}
@@ -219,6 +221,7 @@ func (s *Session) Prefill(tokens []int32, final bool) ([]float32, error) {
 	s.model.stepMu.Lock()
 	defer s.model.stepMu.Unlock()
 	s.syncPrefillPlans()
+	s.ssaDecodeTile = -1
 	for start := 0; start < len(tokens); {
 		n := s.model.prefillRows
 		if remaining := len(tokens) - start; remaining < n {
@@ -365,8 +368,8 @@ func (s *Session) prefillPlan(rows int) (*hip.Plan, error) {
 // attempted first and falls back to normal submission on any validation or
 // launch failure.
 func (s *Session) Decode(token int32) ([]float32, error) {
-	if s != nil && s.ssaPrefill != nil {
-		return nil, fmt.Errorf("gpu: experimental SSA supports prefill only")
+	if s != nil && s.ssaPrefill != nil && s.ssaFailed {
+		return nil, fmt.Errorf("gpu: reset required after SSA execution failure")
 	}
 	if s == nil || s.closed {
 		return nil, fmt.Errorf("gpu: session is closed")
@@ -406,12 +409,21 @@ func (s *Session) Decode(token int32) ([]float32, error) {
 			}
 		}
 	}
-	if err := s.plan.Execute(s.model.stream, token, uint32(s.position), true, s.model.event); err != nil {
+	plan := s.plan
+	if s.ssaPrefill != nil {
+		s.ssaFailed = true
+		if s.ssaReusePlan != nil && s.ssaDecodeTile == s.position/16 && s.position%16 != 0 {
+			plan = s.ssaReusePlan
+		}
+	}
+	if err := plan.Execute(s.model.stream, token, uint32(s.position), true, s.model.event); err != nil {
 		return nil, err
 	}
 	if err := s.model.event.Wait(); err != nil {
 		return nil, err
 	}
+	s.ssaFailed = false
+	s.ssaDecodeTile = s.position / 16
 	s.position++
 	if err := s.model.device.DownloadFloats(s.logits, s.model.act.logits); err != nil {
 		return nil, err
@@ -559,6 +571,7 @@ func (s *Session) Reset() error {
 		return err
 	}
 	s.ssaFailed = false
+	s.ssaDecodeTile = -1
 	s.position = 0
 	s.decodeSteps = 0
 	return nil
@@ -650,6 +663,9 @@ func (s *Session) Close() error {
 	if s.plan != nil {
 		_ = s.plan.Close()
 	}
+	if s.ssaReusePlan != nil {
+		_ = s.ssaReusePlan.Close()
+	}
 	if s.tracePlan != nil {
 		_ = s.tracePlan.Close()
 	}
@@ -660,6 +676,18 @@ func (s *Session) Close() error {
 		_ = plan.Close()
 	}
 	s.prefillPlans = nil
+	for _, adapter := range s.ssaAdapters {
+		for _, b := range []*hip.Buffer{adapter.a, adapter.b} {
+			if b != nil {
+				_ = b.Close()
+			}
+		}
+	}
+	for _, b := range []*hip.Buffer{s.ssaLoRAHidden, s.ssaLoRAOut} {
+		if b != nil {
+			_ = b.Close()
+		}
+	}
 	for _, scratch := range s.ssaPrefill {
 		for _, b := range scratch {
 			if b != nil {

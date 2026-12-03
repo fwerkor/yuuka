@@ -239,6 +239,10 @@ func (m *Model) prefillMMQPrepared(plan *hip.Plan, w weight, x *hip.Buffer,
 // buildDecodePlan constructs the single-token graph over one session's block
 // table and recurrent state.
 func (m *Model) buildDecodePlan(s *Session, trace bool) (*hip.Plan, error) {
+	return m.buildDecodePlanSSA(s, trace, false)
+}
+
+func (m *Model) buildDecodePlanSSA(s *Session, trace, reuse bool) (*hip.Plan, error) {
 	plan, err := m.device.NewPlan()
 	if err != nil {
 		return nil, err
@@ -270,7 +274,7 @@ func (m *Model) buildDecodePlan(s *Session, trace bool) (*hip.Plan, error) {
 				return nil, err
 			}
 		} else {
-			if err := m.addFullAttention(plan, s, i, attnNorm); err != nil {
+			if err := m.addFullAttention(plan, s, i, attnNorm, reuse); err != nil {
 				return nil, err
 			}
 		}
@@ -309,7 +313,7 @@ func (m *Model) buildDecodePlan(s *Session, trace bool) (*hip.Plan, error) {
 	return plan, nil
 }
 
-func (m *Model) addFullAttention(plan *hip.Plan, s *Session, layerIndex int, attnNorm weight) error {
+func (m *Model) addFullAttention(plan *hip.Plan, s *Session, layerIndex int, attnNorm weight, reuse bool) error {
 	cfg := m.config
 	prefix := fmt.Sprintf("blk.%d.", layerIndex)
 	q, err := m.weight(prefix + "attn_q.weight")
@@ -374,6 +378,17 @@ func (m *Model) addFullAttention(plan *hip.Plan, s *Session, layerIndex int, att
 			return err
 		}
 	}
+	if s.ssaAdapters != nil {
+		for _, spec := range []struct {
+			name  string
+			out   *hip.Buffer
+			width int64
+		}{{"q", m.act.q, qDim}, {"k", m.act.k, kvDim}, {"v", m.act.v, kvDim}} {
+			if err := s.addSSAAdapter(plan, layerIndex, spec.name, m.act.norm, spec.out, hidden, spec.width, 1); err != nil {
+				return err
+			}
+		}
+	}
 	if err := plan.AddRMSNormHeadsAt(m.act.q, 0, qNorm.buf, m.act.q, 0,
 		cfg.HeadCount, headDim, 2*headDim, cfg.RMSNormEps); err != nil {
 		return err
@@ -393,7 +408,11 @@ func (m *Model) addFullAttention(plan *hip.Plan, s *Session, layerIndex int, att
 		return err
 	}
 	scale := float32(1.0 / math.Sqrt(float64(headDim)))
-	if err := plan.AddAttentionPagedFormatAt(m.act.q, m.poolK[layerIndex], m.poolV[layerIndex],
+	if scratch, ok := s.ssaPrefill[layerIndex]; ok {
+		if err := plan.AddAttentionPrefillSSA(m.act.q, m.poolK[layerIndex], m.poolV[layerIndex], m.act.attn, s.tableBuf, scratch, 1, s.capacity, m.blockSize, scale, reuse); err != nil {
+			return err
+		}
+	} else if err := plan.AddAttentionPagedFormatAt(m.act.q, m.poolK[layerIndex], m.poolV[layerIndex],
 		m.act.attn, m.act.scores, s.tableBuf,
 		cfg.KVHeadCount, cfg.HeadCount, int(headDim), int(kvDim),
 		m.capacity, s.capacity, m.blockSize, scale, m.kvType); err != nil {
@@ -401,6 +420,15 @@ func (m *Model) addFullAttention(plan *hip.Plan, s *Session, layerIndex int, att
 	}
 	if err := m.decodeActGroup(plan, m.act.attn, oDim, o.dtype); err != nil {
 		return err
+	}
+	if s.ssaAdapters != nil {
+		if err := m.decodeMatmul(plan, o, m.act.attn, m.act.tmp, oDim, hidden); err != nil {
+			return err
+		}
+		if err := s.addSSAAdapter(plan, layerIndex, "o", m.act.attn, m.act.tmp, oDim, hidden, 1); err != nil {
+			return err
+		}
+		return plan.Add(m.act.x, m.act.tmp, hidden)
 	}
 	return m.decodeMatmulResidual(plan, o, m.act.attn, m.act.x, m.act.x, oDim, hidden)
 }
@@ -847,6 +875,17 @@ func (m *Model) addPrefillFullAttention(plan *hip.Plan, s *Session, layerIndex i
 	if err := m.prefillProjections(plan, p.norm, hidden, rows, projections[firstProjection:]); err != nil {
 		return err
 	}
+	if s.ssaAdapters != nil {
+		if cropQuery {
+			return fmt.Errorf("SSA adapter requires uncropped query")
+		}
+		for i, name := range []string{"q", "k", "v"} {
+			projection := projections[i]
+			if err := s.addSSAAdapter(plan, layerIndex, name, p.norm, projection.out, hidden, projection.nOut, rows); err != nil {
+				return err
+			}
+		}
+	}
 	if err := plan.AddRMSNormHeadsBatchAt(p.k, 0, kNorm.buf, p.k, 0,
 		rows, int64(cfg.KVHeadCount), headDim, headDim, cfg.RMSNormEps); err != nil {
 		return err
@@ -904,7 +943,7 @@ func (m *Model) addPrefillFullAttention(plan *hip.Plan, s *Session, layerIndex i
 		!hip.PrefillAttentionMMA(cfg.HeadCount, cfg.KVHeadCount, int(headDim),
 			int(rows), s.position, m.kvType)
 	if scratch, ok := s.ssaPrefill[layerIndex]; ok {
-		if err := plan.AddAttentionPrefillSSA(p.q, m.poolK[layerIndex], m.poolV[layerIndex], p.attn, s.tableBuf, scratch, int(rows), s.capacity, m.blockSize, scale); err != nil {
+		if err := plan.AddAttentionPrefillSSA(p.q, m.poolK[layerIndex], m.poolV[layerIndex], p.attn, s.tableBuf, scratch, int(rows), s.capacity, m.blockSize, scale, false); err != nil {
 			return err
 		}
 	} else if useBlas {
@@ -930,6 +969,9 @@ func (m *Model) addPrefillFullAttention(plan *hip.Plan, s *Session, layerIndex i
 	}
 	oPath := hip.SelectPrefillPath(o.dtype, rows, oDim, hidden)
 	if err := m.prefillMatmulPath(plan, o, p.attn, 0, p.tmp, 0, oDim, hidden, queryRows, oPath); err != nil {
+		return err
+	}
+	if err := s.addSSAAdapter(plan, layerIndex, "o", p.attn, p.tmp, oDim, hidden, queryRows); err != nil {
 		return err
 	}
 	return plan.Add(p.x, p.tmp, queryRows*hidden)

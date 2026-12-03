@@ -327,3 +327,73 @@ frozen codebooks on training windows, and matches HIP's 1024-token budget,
 sharing. It is an adaptation experiment, not an exact CPU/GPU selection
 parity result; tie ordering and numerical precision may differ.
 The adapted weights have not yet been converted or quantized into GGUF.
+
+## BF16 adapter deployment and native decode
+
+The second BF16 35B pilot completed all 48 steps on three A6000s with
+the GPU-compatible 1024-token budget, mixed 2048/4096/8192-token training,
+four 8192-token calibration windows, peak allocated memory
+41.308/42.814/39.442 GiB. One held-out code window per length:
+
+| Context | Calibrated KL | Adapted KL | Dense CE | Adapted CE | Adapted top-1 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4096 | .053337 | .053316 | .445999 | .512767 | .976562 |
+| 8192 | .064572 | .047888 | .344591 | .349795 | .964844 |
+| 16384 | .087310 | .081106 | .563226 | .589568 | .941406 |
+
+Checkpoint: `~/cyh/yuuka-ssa-train/qwen36-ivf-pilot-v2/ssa-adapters.pt`
+on unist2. `export_adapter.py` exports rank-8 FP32 Q/K/V/O factors and
+frozen unit/raw codebooks, including per-file SHA256 and shape checks.
+The HIP diagnostic adds the low-rank delta using two FP32 GEMMs on the
+existing quantized base, before Q/K normalization and RoPE, and before
+the output residual. A standalone GPU-vs-CPU FP32 adapter test passed.
+No GGUF weight merging, requantization, or exact BF16/GGUF equivalence is
+claimed. The 11 MB compressed sidecar was successfully transferred and
+verified on aia1.
+
+```sh
+python bench/sparse-attention/learned/export_adapter.py \
+  --checkpoint /path/ssa-adapters.pt --config /path/config.json --out /path/export
+```
+
+The runtime diagnostic now supports unaligned chunks and native decode.
+Only completed 32-token blocks are appended to the index; local coverage
+extends to the last row of a query tile. Single-token attention reuses the
+existing split-key Flash reduction with selected logical positions. The
+session uses two decode plans, refresh and reuse, so consecutive decode
+tokens in the same absolute 16-token tile reuse the first selected list.
+At a KV-block completion the index still receives the new block. Prefill
+and reset invalidate reuse; failed execution requires reset. Graph capture,
+manual positions, snapshot/restore, speculative verification and scheduler
+use remain unsupported. A nonaligned first decode token selects immediately
+and shares only until the next absolute tile boundary.
+
+Real Qwen3.6 IQ2_XXS/F16 KV on aia1, same WikiText stream and forced 64
+continuation tokens, original trace-calibrated codebooks, no adapters:
+
+| Decode implementation | Prefix | Dense tok/s | SSA tok/s | SSA / dense | Decode KL |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Single-row WMMA | 8197 | 59.792 | 35.289 | .5902 | .016007 |
+| Split-key Flash | 8197 | 59.350 | 47.102 | .7936 | .016122 |
+| Split-key with tile reuse | 8197 | 59.983 | 58.079 | .9683 | .018173 |
+
+At 8197 tokens, reused decode path prefill was 1465.705 versus 1236.184
+tok/s (1.1857x), KL .030900 over 17 sampled positions. These are individual
+wall-clock runs, not statistically repeated measurements.
+
+The trained BF16 checkpoint was also tested on the same quantized base
+at 32768 tokens with per-token retrieval (split-key, before tile reuse):
+707.026 dense vs 1366.844 SSA+adapter tok/s (1.9332x); 44.891 dense vs
+33.527 SSA+adapter decode tok/s. Prefill KL .088234, CE
+1.369229/1.414556, top-1 .875; forced decode KL .150072, top-1 .84375.
+The previous trace-calibrated codebook baseline had KL .077216, but
+both codebook calibration and adapters changed, so this does not isolate
+the effect of LoRA. A same-codebook ablation is necessary, including
+decode behavior with tile reuse. These experiments do not yet establish
+quality recovery on the IQ2_XXS model.
+
+Set `YUUKA_SSA_DECODE_TOKENS=64` for the forced continuation test,
+`YUUKA_SSA_ADAPTER=/path/export` to load both trained codebooks and LoRA,
+or set only `YUUKA_SSA_BOOKS=/path/export` to evaluate the same codebooks
+without adapters. `YUUKA_SSA_NO_REUSE=1` selects the per-token retrieval
+control. Tests remain opt-in and production dispatch is unchanged.
