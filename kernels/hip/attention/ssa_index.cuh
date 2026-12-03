@@ -84,7 +84,47 @@ __device__ float group_score(const float *q,const float *k,int lane){
     return best;
 }
 
-template<int ProbeCount=Probes,int PoolCount=Pool,int GridCount=Uniform,int SortCount=Padded>
+// A head-normalized mixture ranks blocks by their mean probability across
+// the four heads. Only the bounded candidate pool participates in softmax.
+__device__ float warp_max(float x) {
+    for(int offset=16;offset>0;offset/=2)x=fmaxf(x,__shfl_xor(x,offset,32));
+    return x;
+}
+__device__ void head_scores(const float *q,const float *k,int lane,float *dst,int stride) {
+    #pragma unroll
+    for(int h=0;h<4;++h){
+        float sum=0;
+        #pragma unroll
+        for(int d=lane;d<HD;d+=32)sum+=q[h*2*HD+d]*k[d];
+        sum=warp_reduce_sum(sum);
+        if(lane==0)dst[h*stride]=sum/16.f;
+    }
+}
+
+// Each wave normalizes one head. Empty distributions are represented by
+// zero inverse sums and contribute nothing. Invalid candidates stay masked.
+__device__ void mixture_stats(const float *values,int width,int stride,
+    int lane,int wave,float *maxima,float *inverse) {
+    if(wave<4){
+        float peak=-INFINITY;
+        for(int i=lane;i<width;i+=32)peak=fmaxf(peak,values[wave*stride+i]);
+        peak=warp_max(peak);
+        float sum=0;
+        if(isfinite(peak))
+            for(int i=lane;i<width;i+=32)sum+=expf(values[wave*stride+i]-peak);
+        sum=warp_reduce_sum(sum);
+        if(lane==0){maxima[wave]=peak;inverse[wave]=sum>0?1.f/sum:0.f;}
+    }
+}
+__device__ float mixture(const float *values,int stride,const float *maxima,const float *inverse) {
+    float sum=0;
+    #pragma unroll
+    for(int h=0;h<4;++h)
+        if(inverse[h]>0)sum+=expf(values[h*stride]-maxima[h])*inverse[h];
+    return sum*.25f;
+}
+
+template<int ProbeCount=Probes,int PoolCount=Pool,int GridCount=Uniform,int SortCount=Padded,bool Balanced=false>
 __global__ void select(const float *q,const float *mean,const float *raw,
                        const int32_t *post,const int32_t *sizes,int capacity,
                        int heads,int kv_heads,int rows,int position,
@@ -101,15 +141,35 @@ __global__ void select(const float *q,const float *mean,const float *raw,
     __shared__ float bucket_score[Tables*Buckets];
     __shared__ int bucket_count[Tables*Buckets];
     __shared__ int chosen[Tables*ProbeCount];
+    // Reuse this workspace for bucket scoring and final candidate scoring.
+    __shared__ float logits[Balanced?4*SortCount:1];
+    __shared__ float peaks[Balanced?4:1],inverse[Balanced?4:1];
     for(int i=tid;i<SortCount;i+=Threads)ids[i]=INT_MAX;
     for(int i=wave;i<Tables*Buckets;i+=Waves){
         int64_t ix=int64_t(kv)*Tables*Buckets+i;
         int n=before(post+ix*capacity,sizes[ix],first);
         const float *center=raw+ix*HD;
-        float s=group_score(query,center,lane);
-        if(lane==0){bucket_score[i]=n?s:-INFINITY;bucket_count[i]=n;}
+        if constexpr (Balanced) {
+            if(n)head_scores(query,center,lane,logits+i,SortCount);
+            else if(lane==0)for(int h=0;h<4;++h)logits[h*SortCount+i]=-INFINITY;
+        } else {
+            float s=group_score(query,center,lane);
+            if(lane==0)bucket_score[i]=n?s:-INFINITY;
+        }
+        if(lane==0)bucket_count[i]=n;
     }
     __syncthreads();
+    if constexpr (Balanced) {
+        for(int t=0;t<Tables;++t){
+            mixture_stats(logits+t*Buckets,Buckets,SortCount,lane,wave,peaks,inverse);
+            __syncthreads();
+            if(tid<Buckets){
+                int i=t*Buckets+tid;
+                bucket_score[i]=bucket_count[i]?mixture(logits+i,SortCount,peaks,inverse):-INFINITY;
+            }
+            __syncthreads();
+        }
+    }
     if(tid<Tables){
         int offset=tid*Buckets;
         for(int p=0;p<ProbeCount;++p){
@@ -146,12 +206,25 @@ __global__ void select(const float *q,const float *mean,const float *raw,
         __syncthreads();
     }
     for(int i=wave;i<SortCount;i+=Waves){
-        int id=ids[i];float s=-INFINITY;
-        if(id!=INT_MAX&&(i==0||id!=ids[i-1]))
-            s=group_score(query,mean+(int64_t(kv)*capacity+id)*HD,lane);
-        if(lane==0)score[i]=s;
+        int id=ids[i];
+        bool valid=id!=INT_MAX&&(i==0||id!=ids[i-1]);
+        if constexpr (Balanced) {
+            if(valid)head_scores(query,mean+(int64_t(kv)*capacity+id)*HD,lane,logits+i,SortCount);
+            else if(lane==0)for(int h=0;h<4;++h)logits[h*SortCount+i]=-INFINITY;
+        } else {
+            float s=valid?group_score(query,mean+(int64_t(kv)*capacity+id)*HD,lane):-INFINITY;
+            if(lane==0)score[i]=s;
+        }
     }
     __syncthreads();
+    if constexpr (Balanced) {
+        mixture_stats(logits,SortCount,SortCount,lane,wave,peaks,inverse);
+        __syncthreads();
+        for(int i=tid;i<SortCount;i+=Threads)
+            score[i]=(ids[i]!=INT_MAX&&(i==0||ids[i]!=ids[i-1]))?
+                mixture(logits+i,SortCount,peaks,inverse):-INFINITY;
+        __syncthreads();
+    }
     // Descending score with deterministic ID tie break.
     for(int k=2;k<=SortCount;k*=2)for(int j=k/2;j>0;j/=2){
         for(int i=tid;i<SortCount;i+=Threads){

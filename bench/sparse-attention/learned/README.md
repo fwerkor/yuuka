@@ -453,3 +453,68 @@ A 64K/128K 2048-token quality sweep and the retrieval diagnostics have
 been launched serially; the first 128K attempt at the original budget
 stopped at the resource guard after completing 64K. No 128K result
 is claimed yet.
+
+## 128K scaling and head-balanced routing
+
+The longer 2048-token wide-selector run completed with BF16-calibrated
+books, no LoRA, the same IQ2_XXS GGUF and WikiText document stream:
+
+| Context | Dense pp tok/s | SSA pp tok/s | Dense tg tok/s | SSA tg tok/s | Prefill KL | Decode KL |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 32768 | 701.859 | 1332.364 | 44.075 | 58.797 | .017859 | .056625 |
+| 65536 | 441.459 | 1333.085 | 35.177 | 57.872 | .068547 | .228485 |
+| 131072 | 248.499 | 1337.649 | 22.766 | 59.598 | .242881 | .283709 |
+
+The 128K speedup is 5.3829x prefill and 2.6178x decode; sampled prefill CE
+increased from 1.558394 to 1.822517. Prefill top-1 agreement is .812500,
+forced decode agreement .921875. All are single dense-first runs, sampled
+every 512 tokens and 64 forced continuation steps, not full-corpus
+perplexity or task-quality claims. The 8K exact-answer diagnostic passed
+3/3 on both paths for 1024 and 2048 wide budgets; the 32K diagnostic
+passed 3/3 on both paths for 2048 wide. All cases use different answers
+and 10%, 50%, and 90% insertion depths on the same held-out source stream.
+
+The new `head_balance.py` trace probe compares shared-head score
+aggregation at all sampled positions from 8K through 32K. A mean of
+the four per-head softmax distributions over eligible bucket centers
+and then over the deduplicated bounded candidate pool is better than
+the raw maximum dot score on the training trace and both held-out traces.
+The BF16 pilot-v2 codebooks are frozen throughout; teacher attention mass
+is used only to evaluate the selected block lists.
+
+| Trace | Budget | Max-dot mean mass | Mixture mean mass | Max-dot mean weakest head | Mixture mean weakest head |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Training source | 1024 | .56918 | .58338 | .41279 | .42504 |
+| Training source | 2048 | .65822 | .67211 | .52643 | .54024 |
+| Held-out code | 1024 | .75107 | .76132 | .61399 | .62414 |
+| Held-out code | 2048 | .80811 | .81701 | .69699 | .70659 |
+| WikiText | 1024 | .73679 | .74651 | .60649 | .61675 |
+| WikiText | 2048 | .79230 | .80117 | .68592 | .69369 |
+
+`YUUKA_SSA_BALANCED=1` enables the corresponding HIP implementation.
+It uses the same bounded candidate count and exact-token budget, stable
+FP32 max-subtracted normalization, and explicitly masked duplicates and
+ineligible postings. This is an optional approximation to per-head
+attention mass, not the dense teacher. The independent CPU selection
+probe `bench/hip/ssa_balance_probe.hip` uses double-precision scoring,
+random deterministic inputs, empty buckets and future postings; all 12
+position/budget combinations (0,127,8197,32768 crossed with
+1024/2048/4096) matched exactly on all four groups on gfx1151.
+
+```sh
+hipcc -O3 -std=c++17 --offload-arch=gfx1151 \
+  -Ibackend/hip/bridge -Ikernels/hip bench/hip/ssa_balance_probe.hip \
+  -o /tmp/ssa_balance_probe
+/tmp/ssa_balance_probe
+```
+
+The diagnostic now also allows `YUUKA_SSA_DECODE_BUDGET=4096` independent
+of the prefill budget and `YUUKA_SSA_REFRESH=1/2/4/8/16` (default 16).
+The buffer capacity covers the maximum of the two budgets; selection
+reuse is confined to one absolute refresh interval and never crosses a
+16-token tile boundary. Prefill and reset invalidate reuse. This makes
+it possible to trade decode quality for bounded extra computation without
+making all prefill tokens more expensive. Original defaults and normal
+dispatch remain unchanged. HIP compilation, Go tests/vet, adapter parity
+and dense regressions passed; the end-to-end mixture/refresh sweep is a
+separate experiment and should be evaluated before selecting new defaults.

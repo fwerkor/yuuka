@@ -37,7 +37,24 @@ func enableSSAPrefill(s *Session, dir string) error {
 		s.ssaBudget = n
 	}
 	s.ssaWide = os.Getenv("YUUKA_SSA_WIDE") == "1"
-	budget := uint64(s.ssaBudget)
+	s.ssaBalanced = os.Getenv("YUUKA_SSA_BALANCED") == "1"
+	s.ssaDecodeBudget = s.ssaBudget
+	if v := os.Getenv("YUUKA_SSA_DECODE_BUDGET"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || (n != 1024 && n != 2048 && n != 4096) {
+			return fmt.Errorf("invalid SSA decode budget %q", v)
+		}
+		s.ssaDecodeBudget = n
+	}
+	s.ssaRefresh = 16
+	if v := os.Getenv("YUUKA_SSA_REFRESH"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 16 || 16%n != 0 {
+			return fmt.Errorf("invalid SSA refresh %q", v)
+		}
+		s.ssaRefresh = n
+	}
+	budget := uint64(max(s.ssaBudget, s.ssaDecodeBudget))
 	blocks := uint64(s.capacity / 32)
 	lists := uint64((s.model.prefillRows + 15) / 16 * 4)
 	entries := uint64(256)

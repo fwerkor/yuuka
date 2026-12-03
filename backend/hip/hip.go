@@ -2133,7 +2133,7 @@ func (p *Plan) addAttentionPrefillPaged(q *Buffer, qOff uint64, kPool, vPool, ou
 }
 
 // AddAttentionPrefillSSA appends the experimental Qwen3.6 route.
-func (p *Plan) AddAttentionPrefillSSA(q, k, v, out, table *Buffer, scratch [9]*Buffer, rows, capacity, page int, scale float32, reuse bool, budget int, wide bool) error {
+func (p *Plan) AddAttentionPrefillSSA(q, k, v, out, table *Buffer, scratch [9]*Buffer, rows, capacity, page int, scale float32, reuse bool, budget int, wide, balanced bool) error {
 	if rows <= 0 || capacity < rows || capacity%32 != 0 || capacity > 262144 || page <= 0 {
 		return errors.New("hip: invalid SSA prefill geometry")
 	}
@@ -2155,6 +2155,9 @@ func (p *Plan) AddAttentionPrefillSSA(q, k, v, out, table *Buffer, scratch [9]*B
 	}
 	if wide {
 		op.flags |= C.YUUKA_OP_FLAG_SSA_WIDE
+	}
+	if balanced {
+		op.flags |= C.YUUKA_OP_FLAG_SSA_BALANCED
 	}
 	if reuse {
 		if rows != 1 {

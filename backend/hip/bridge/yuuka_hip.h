@@ -175,6 +175,7 @@ typedef enum yuuka_op_code {
 #define YUUKA_OP_FLAG_SSA_BUDGET_2048 0x80u
 #define YUUKA_OP_FLAG_SSA_BUDGET_4096 0x100u
 #define YUUKA_OP_FLAG_SSA_WIDE 0x200u
+#define YUUKA_OP_FLAG_SSA_BALANCED 0x400u
 
 /* GEMM implementation selection carried in yuuka_op.u[1]. AUTO uses the
  * compiled default for the dtype. BLAS is the rocBLAS route and requires FP16

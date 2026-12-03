@@ -616,7 +616,7 @@ hipError_t launch_attention_prefill_ssa_f32(
     const int32_t *block_table, int page, int capacity, int rows, int position,
     float scale, const float *unit, const float *raw, float *means,
     int32_t *codes, int32_t *posts, int32_t *sizes, int32_t *selection,
-    int32_t *counts, float *decode_partial, bool reuse, int budget, bool wide, hipStream_t stream) {
+    int32_t *counts, float *decode_partial, bool reuse, int budget, bool wide, bool balanced, hipStream_t stream) {
     using namespace ssa_probe;
     constexpr int heads=16, kv_heads=2;
     if (position<0 || rows<=0 || (budget!=1024 && budget!=2048 && budget!=4096) ||
@@ -641,7 +641,13 @@ hipError_t launch_attention_prefill_ssa_f32(
     }
     if(!reuse) {
         const dim3 grid(heads/4,(rows+Tile-1)/Tile);
-        if(wide)
+        if(wide && balanced)
+            select<16,32,128,2048,true><<<grid,Threads,0,stream>>>(q,means,raw,posts,sizes,
+                blocks,heads,kv_heads,rows,position,selection,counts,budget/Block);
+        else if(balanced)
+            select<Probes,Pool,Uniform,Padded,true><<<grid,Threads,0,stream>>>(q,means,raw,posts,sizes,
+                blocks,heads,kv_heads,rows,position,selection,counts,budget/Block);
+        else if(wide)
             select<16,32,128,2048><<<grid,Threads,0,stream>>>(q,means,raw,posts,sizes,
                 blocks,heads,kv_heads,rows,position,selection,counts,budget/Block);
         else

@@ -41,6 +41,9 @@ type Session struct {
 	attentionTrace            map[int]attentionTraceBuffers
 	ssaPrefill                map[int][9]*hip.Buffer
 	ssaBudget                 int
+	ssaDecodeBudget           int
+	ssaRefresh                int
+	ssaBalanced               bool
 	ssaWide                   bool
 	ssaFailed                 bool
 	ssaReusePlan              *hip.Plan
@@ -414,7 +417,7 @@ func (s *Session) Decode(token int32) ([]float32, error) {
 	plan := s.plan
 	if s.ssaPrefill != nil {
 		s.ssaFailed = true
-		if s.ssaReusePlan != nil && s.ssaDecodeTile == s.position/16 && s.position%16 != 0 {
+		if s.ssaReusePlan != nil && s.ssaDecodeTile == s.position/s.ssaRefresh && s.position%16 != 0 {
 			plan = s.ssaReusePlan
 		}
 	}
@@ -425,7 +428,9 @@ func (s *Session) Decode(token int32) ([]float32, error) {
 		return nil, err
 	}
 	s.ssaFailed = false
-	s.ssaDecodeTile = s.position / 16
+	if s.ssaPrefill != nil {
+		s.ssaDecodeTile = s.position / s.ssaRefresh
+	}
 	s.position++
 	if err := s.model.device.DownloadFloats(s.logits, s.model.act.logits); err != nil {
 		return nil, err
