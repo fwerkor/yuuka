@@ -20,17 +20,17 @@ import (
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
-// enableSSAPrefill reads research-only environment switches. Runtime users
-// configure SSA explicitly through SSAOptions instead.
-func ssaTestOptions(dir string) (SSAOptions, error) {
-	opts := SSAOptions{Books: dir, PrefillBudget: 1024, Refresh: 16, Wide: os.Getenv("YUUKA_SSA_WIDE") == "1", Balanced: os.Getenv("YUUKA_SSA_BALANCED") == "1"}
+// enableIRAPrefill reads research-only environment switches. Runtime users
+// configure IRA explicitly through IRAOptions instead.
+func iraTestOptions(dir string) (IRAOptions, error) {
+	opts := IRAOptions{Books: dir, PrefillBudget: 1024, Refresh: 16, Wide: os.Getenv("YUUKA_IRA_WIDE") == "1", Balanced: os.Getenv("YUUKA_IRA_BALANCED") == "1"}
 	for _, setting := range []struct {
 		name string
 		dest *int
 	}{
-		{"YUUKA_SSA_BUDGET", &opts.PrefillBudget},
-		{"YUUKA_SSA_DECODE_BUDGET", &opts.DecodeBudget},
-		{"YUUKA_SSA_REFRESH", &opts.Refresh},
+		{"YUUKA_IRA_BUDGET", &opts.PrefillBudget},
+		{"YUUKA_IRA_DECODE_BUDGET", &opts.DecodeBudget},
+		{"YUUKA_IRA_REFRESH", &opts.Refresh},
 	} {
 		if v := os.Getenv(setting.name); v != "" {
 			n, err := strconv.Atoi(v)
@@ -41,22 +41,22 @@ func ssaTestOptions(dir string) (SSAOptions, error) {
 		}
 	}
 	var err error
-	opts.LayerPrefill, err = parseLayerBudgets(os.Getenv("YUUKA_SSA_LAYER_BUDGETS"))
+	opts.LayerPrefill, err = parseLayerBudgets(os.Getenv("YUUKA_IRA_LAYER_BUDGETS"))
 	if err != nil {
 		return opts, err
 	}
-	opts.LayerDecode, err = parseLayerBudgets(os.Getenv("YUUKA_SSA_LAYER_DECODE_BUDGETS"))
+	opts.LayerDecode, err = parseLayerBudgets(os.Getenv("YUUKA_IRA_LAYER_DECODE_BUDGETS"))
 	if err != nil {
 		return opts, err
 	}
 	return opts, nil
 }
 
-// enableSSAAdapter loads only the experimental sidecar; it does not alter
+// enableIRAAdapter loads only the experimental sidecar; it does not alter
 // or requantize the underlying GGUF weights.
-func enableSSAAdapter(s *Session, dir string) error {
-	if s.ssaPrefill == nil || s.ssaAdapters != nil || s.position != 0 || len(s.prefillPlans) != 0 {
-		return fmt.Errorf("SSA adapter requires fresh SSA session")
+func enableIRAAdapter(s *Session, dir string) error {
+	if s.iraPrefill == nil || s.iraAdapters != nil || s.position != 0 || len(s.prefillPlans) != 0 {
+		return fmt.Errorf("IRA adapter requires fresh IRA session")
 	}
 	var meta struct {
 		Format string
@@ -73,11 +73,11 @@ func enableSSAAdapter(s *Session, dir string) error {
 	if err := json.Unmarshal(data, &meta); err != nil {
 		return err
 	}
-	if meta.Format != "yuuka-ssa-adapter-v1" || meta.Rank != 8 {
-		return fmt.Errorf("invalid SSA adapter format")
+	if (meta.Format != "yuuka-ira-adapter-v1" && meta.Format != "yuuka-ssa-adapter-v1") || meta.Rank != 8 {
+		return fmt.Errorf("invalid IRA adapter format")
 	}
-	s.ssaAdapters = make(map[string]ssaAdapter)
-	for layer := range s.ssaPrefill {
+	s.iraAdapters = make(map[string]iraAdapter)
+	for layer := range s.iraPrefill {
 		for _, kind := range []string{"unit", "raw"} {
 			name := fmt.Sprintf("%03d-%s.f32", layer, kind)
 			x, err := os.ReadFile(filepath.Join(dir, name))
@@ -93,7 +93,7 @@ func enableSSAAdapter(s *Session, dir string) error {
 			name    string
 			in, out int
 		}{{"q", 2048, 8192}, {"k", 2048, 512}, {"v", 2048, 512}, {"o", 4096, 2048}} {
-			var a ssaAdapter
+			var a iraAdapter
 			key := fmt.Sprintf("%d-%s", layer, spec.name)
 			for i, n := range []int{8 * spec.in * 4, 8 * spec.out * 4} {
 				name := fmt.Sprintf("%03d-%s-%s.f32", layer, spec.name, []string{"a", "b"}[i])
@@ -114,18 +114,18 @@ func enableSSAAdapter(s *Session, dir string) error {
 				} else {
 					a.b = b
 				}
-				s.ssaAdapters[key] = a
+				s.iraAdapters[key] = a
 				if err := s.model.device.Upload(b, x); err != nil {
 					return err
 				}
 			}
 		}
 	}
-	s.ssaLoRAHidden, err = s.model.device.Alloc(uint64(s.model.prefillRows) * 8 * 4)
+	s.iraLoRAHidden, err = s.model.device.Alloc(uint64(s.model.prefillRows) * 8 * 4)
 	if err != nil {
 		return err
 	}
-	s.ssaLoRAOut, err = s.model.device.Alloc(uint64(s.model.prefillRows) * 8192 * 4)
+	s.iraLoRAOut, err = s.model.device.Alloc(uint64(s.model.prefillRows) * 8192 * 4)
 	return err
 }
 
@@ -150,10 +150,10 @@ func distribution(a, b []float32) (float64, float64) {
 	return kl, logB
 }
 
-func TestGPURealSSAPrefill(t *testing.T) {
-	path, prompt, books := os.Getenv("YUUKA_TRACE_MODEL"), os.Getenv("YUUKA_TRACE_PROMPT"), os.Getenv("YUUKA_SSA_BOOKS")
+func TestGPURealIRAPrefill(t *testing.T) {
+	path, prompt, books := os.Getenv("YUUKA_TRACE_MODEL"), os.Getenv("YUUKA_TRACE_PROMPT"), os.Getenv("YUUKA_IRA_BOOKS")
 	if path == "" || prompt == "" || books == "" {
-		t.Skip("set model, prompt and SSA books")
+		t.Skip("set model, prompt and IRA books")
 	}
 	n := 8192
 	if v := os.Getenv("YUUKA_TRACE_TOKENS"); v != "" {
@@ -164,7 +164,7 @@ func TestGPURealSSAPrefill(t *testing.T) {
 		}
 	}
 	decode := 0
-	if v := os.Getenv("YUUKA_SSA_DECODE_TOKENS"); v != "" {
+	if v := os.Getenv("YUUKA_IRA_DECODE_TOKENS"); v != "" {
 		var err error
 		decode, err = strconv.Atoi(v)
 		if err != nil || decode < 0 || decode > 1024 {
@@ -206,12 +206,12 @@ func TestGPURealSSAPrefill(t *testing.T) {
 			if adapter != "" {
 				selectedBooks = adapter
 			}
-			opts, err := ssaTestOptions(selectedBooks)
+			opts, err := iraTestOptions(selectedBooks)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if adapter == "" && os.Getenv("YUUKA_SSA_NO_REUSE") == "" {
-				if os.Getenv("YUUKA_SSA_VALIDATE_FAILURE") == "1" {
+			if adapter == "" && os.Getenv("YUUKA_IRA_NO_REUSE") == "" {
+				if os.Getenv("YUUKA_IRA_VALIDATE_FAILURE") == "1" {
 					// Fail after allocating the first full-attention layer,
 					// then activate the valid configuration on the same runtime.
 					partial := t.TempDir()
@@ -227,23 +227,23 @@ func TestGPURealSSAPrefill(t *testing.T) {
 					bad := opts
 					bad.Books = partial
 					old := rt.session.plan
-					if err := rt.EnableSSA(bad); err == nil || rt.session.ssaPrefill != nil || rt.session.plan != old {
-						t.Fatal("failed SSA activation modified the dense runtime")
+					if err := rt.EnableIRA(bad); err == nil || rt.session.iraPrefill != nil || rt.session.plan != old {
+						t.Fatal("failed IRA activation modified the dense runtime")
 					}
-					t.Log("partial SSA activation rollback passed")
+					t.Log("partial IRA activation rollback passed")
 				}
-				if err := rt.EnableSSA(opts); err != nil {
+				if err := rt.EnableIRA(opts); err != nil {
 					t.Fatal(err)
 				}
 				if err := rt.SetPrefillChunk(256); err == nil {
-					t.Fatal("changed SSA chunk after activation")
+					t.Fatal("changed IRA chunk after activation")
 				}
 			} else {
-				if err := rt.session.allocateSSA(opts); err != nil {
+				if err := rt.session.allocateIRA(opts); err != nil {
 					t.Fatal(err)
 				}
 				if adapter != "" {
-					if err := enableSSAAdapter(rt.session, adapter); err != nil {
+					if err := enableIRAAdapter(rt.session, adapter); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -253,13 +253,13 @@ func TestGPURealSSAPrefill(t *testing.T) {
 				}
 				_ = rt.session.plan.Close()
 				rt.session.plan = plan
-				rt.session.ssaDecodeTile = -1
-				if os.Getenv("YUUKA_SSA_NO_REUSE") == "" {
-					reuse, err := rt.model.buildDecodePlanSSA(rt.session, false, true)
+				rt.session.iraDecodeTile = -1
+				if os.Getenv("YUUKA_IRA_NO_REUSE") == "" {
+					reuse, err := rt.model.buildDecodePlanIRA(rt.session, false, true)
 					if err != nil {
 						t.Fatal(err)
 					}
-					rt.session.ssaReusePlan = reuse
+					rt.session.iraReusePlan = reuse
 				}
 				rt.session.graphEnabled = false
 			}
@@ -294,7 +294,7 @@ func TestGPURealSSAPrefill(t *testing.T) {
 		return logits, generated, elapsed, dtime
 	}
 	a, ad, da, dda := run(false, "")
-	b, bd, db, ddb := run(true, os.Getenv("YUUKA_SSA_ADAPTER"))
+	b, bd, db, ddb := run(true, os.Getenv("YUUKA_IRA_ADAPTER"))
 	var kl, ceA, ceB float64
 	agree := 0
 	for i := range a {
@@ -312,7 +312,7 @@ func TestGPURealSSAPrefill(t *testing.T) {
 		}
 	}
 	count := float64(len(a))
-	t.Logf("SSA_RESULT tokens=%d speedup=%.4f KL=%.6f dense_ce=%.6f sparse_ce=%.6f top1=%.6f samples=%d", n, da.Seconds()/db.Seconds(), kl/count, ceA/count, ceB/count, float64(agree)/count, len(a))
+	t.Logf("IRA_RESULT tokens=%d speedup=%.4f KL=%.6f dense_ce=%.6f sparse_ce=%.6f top1=%.6f samples=%d", n, da.Seconds()/db.Seconds(), kl/count, ceA/count, ceB/count, float64(agree)/count, len(a))
 	if decode > 0 {
 		var kl float64
 		agree := 0
@@ -326,14 +326,14 @@ func TestGPURealSSAPrefill(t *testing.T) {
 				agree++
 			}
 		}
-		t.Logf("SSA_DECODE tokens=%d speedup=%.4f KL=%.6f top1=%.6f", decode, dda.Seconds()/ddb.Seconds(), kl/float64(decode), float64(agree)/float64(decode))
+		t.Logf("IRA_DECODE tokens=%d speedup=%.4f KL=%.6f top1=%.6f", decode, dda.Seconds()/ddb.Seconds(), kl/float64(decode), float64(agree)/float64(decode))
 	}
 
 }
 
-// TestSSAAdapterFP32 validates both low-rank matrix products and residual
+// TestIRAAdapterFP32 validates both low-rank matrix products and residual
 // accumulation against an independent CPU calculation.
-func TestSSAAdapterFP32(t *testing.T) {
+func TestIRAAdapterFP32(t *testing.T) {
 	device, err := hip.Open(0)
 	if err != nil {
 		t.Skipf("HIP device unavailable: %v", err)
@@ -369,14 +369,14 @@ func TestSSAAdapterFP32(t *testing.T) {
 		return b
 	}
 	a, b, x, y := vec(rank*nIn, .1), vec(nOut*rank, .2), vec(rows*nIn, .3), vec(rows*nOut, .4)
-	s := Session{ssaAdapters: map[string]ssaAdapter{"0-q": {a: alloc(a), b: alloc(b)}}, ssaLoRAHidden: alloc(make([]float32, rows*rank)), ssaLoRAOut: alloc(make([]float32, rows*nOut))}
+	s := Session{iraAdapters: map[string]iraAdapter{"0-q": {a: alloc(a), b: alloc(b)}}, iraLoRAHidden: alloc(make([]float32, rows*rank)), iraLoRAOut: alloc(make([]float32, rows*nOut))}
 	input, output := alloc(x), alloc(y)
 	plan, err := device.NewPlan()
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer plan.Close()
-	if err := s.addSSAAdapter(plan, 0, "q", input, output, nIn, nOut, rows); err != nil {
+	if err := s.addIRAAdapter(plan, 0, "q", input, output, nIn, nOut, rows); err != nil {
 		t.Fatal(err)
 	}
 	if err := plan.Execute(stream, 0, 0, true, event); err != nil {

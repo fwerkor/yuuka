@@ -321,12 +321,12 @@ hipError_t launch_attention_prefill_paged_f32(float * out, const float * q,
                                         bool prefer_wmma, float * partial, int forced_splits,
                                         hipStream_t stream);
 
-hipError_t launch_ssa_decode_f32(float *out,const float *q,
+hipError_t launch_ira_decode_f32(float *out,const float *q,
     const void *k,const void *v,const int32_t *page,int page_size,int position,
     float scale,const int32_t *selected,const int32_t *counts,float *partial,int stride,
     hipStream_t stream);
 
-hipError_t launch_attention_prefill_ssa_f32(
+hipError_t launch_attention_prefill_ira_f32(
     float *out, const float *q, const void *k_pool, const void *v_pool,
     const int32_t *block_table, int page, int capacity, int rows, int position,
     float scale, const float *unit, const float *raw, float *means,

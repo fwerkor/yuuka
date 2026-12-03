@@ -16,14 +16,14 @@ import (
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
-// TestGPURealSSARetrieval is a deliberately small, deterministic exact-answer
+// TestGPURealIRARetrieval is a deliberately small, deterministic exact-answer
 // diagnostic, not a RULER benchmark. It scores dense and sparse greedy outputs
 // independently on an identical prompt with one record in unrelated text.
 // The three independent prompts also exercise session Reset between runs.
-func TestGPURealSSARetrieval(t *testing.T) {
-	path, prompt, books := os.Getenv("YUUKA_TRACE_MODEL"), os.Getenv("YUUKA_TRACE_PROMPT"), os.Getenv("YUUKA_SSA_BOOKS")
+func TestGPURealIRARetrieval(t *testing.T) {
+	path, prompt, books := os.Getenv("YUUKA_TRACE_MODEL"), os.Getenv("YUUKA_TRACE_PROMPT"), os.Getenv("YUUKA_IRA_BOOKS")
 	if path == "" || prompt == "" || books == "" {
-		t.Skip("set model, independent filler text and SSA books")
+		t.Skip("set model, independent filler text and IRA books")
 	}
 	n := 8192
 	if v := os.Getenv("YUUKA_TRACE_TOKENS"); v != "" {
@@ -102,11 +102,11 @@ func TestGPURealSSARetrieval(t *testing.T) {
 				t.Fatal(err)
 			}
 			if sparse {
-				opts, err := ssaTestOptions(books)
+				opts, err := iraTestOptions(books)
 				if err != nil {
 					t.Fatal(err)
 				}
-				if err := rt.EnableSSA(opts); err != nil {
+				if err := rt.EnableIRA(opts); err != nil {
 					t.Fatal(err)
 				}
 			}
@@ -148,9 +148,9 @@ func TestGPURealSSARetrieval(t *testing.T) {
 				if ok {
 					correct++
 				}
-				t.Logf("SSA_RETRIEVAL sparse=%t tokens=%d depth=%d expected=%q output=%q correct=%t prefill=%s", sparse, len(e.ids), e.depth, e.answer, out, ok, elapsed)
+				t.Logf("IRA_RETRIEVAL sparse=%t tokens=%d depth=%d expected=%q output=%q correct=%t prefill=%s", sparse, len(e.ids), e.depth, e.answer, out, ok, elapsed)
 			}
-			t.Logf("SSA_RETRIEVAL_TOTAL sparse=%t correct=%d cases=%d budget=%d wide=%t", sparse, correct, len(examples), rt.session.ssaBudget, rt.session.ssaWide)
+			t.Logf("IRA_RETRIEVAL_TOTAL sparse=%t correct=%d cases=%d budget=%d wide=%t", sparse, correct, len(examples), rt.session.iraBudget, rt.session.iraWide)
 		}()
 	}
 }

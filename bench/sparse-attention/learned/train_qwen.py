@@ -19,7 +19,7 @@ from torch.utils.checkpoint import checkpoint
 from transformers import AutoTokenizer
 from transformers.models.qwen3_5 import modeling_qwen3_5 as qwen
 
-from ssa import Config, Router, dense_attention, sparse_attention
+from ira import Config, Router, dense_attention, sparse_attention
 
 
 class LoRA(nn.Module):
@@ -55,8 +55,8 @@ class Pilot:
                 continue
             h = attn.config.num_attention_heads
             kv = attn.config.num_key_value_heads
-            attn.ssa_router = Router(h,kv,attn.head_dim,cfg).to('cuda')
-            self.routers.append(attn.ssa_router)
+            attn.ira_router = Router(h,kv,attn.head_dim,cfg).to('cuda')
+            self.routers.append(attn.ira_router)
             for name in ('q_proj','k_proj','v_proj','o_proj'):
                 adapter = LoRA(getattr(attn,name))
                 setattr(attn,name,adapter)
@@ -73,7 +73,7 @@ class Pilot:
         if q.size(-2) != k.size(-2) or q.size(0) != 1 or dropout:
             raise ValueError('pilot requires unpadded single-document prefill without cache/dropout')
         self.calls += 1
-        router = module.ssa_router
+        router = module.ira_router
         if self.mode == 'router':
             with torch.enable_grad():
                 self.router_losses.append(router.distill(q,k))
@@ -219,8 +219,8 @@ def main():
     out=Path(args.out);out.mkdir(parents=True,exist_ok=False)
     torch.save({'config':vars(cfg),'base':args.model,'router':[r.state_dict() for r in pilot.routers],
                 'lora':[{'a':a.a.detach().cpu(),'b':a.b.detach().cpu(),'scale':a.scale} for a in pilot.adapters],
-                'seed':args.seed},out/'ssa-adapters.pt')
-    log('saved',path=str(out/'ssa-adapters.pt'))
+                'seed':args.seed},out/'ira-adapters.pt')
+    log('saved',path=str(out/'ira-adapters.pt'))
 
 
 if __name__=='__main__':

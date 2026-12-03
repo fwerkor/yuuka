@@ -1,9 +1,9 @@
 import unittest
 import torch
-from ssa import Config, Router, dense_attention, sparse_attention
+from ira import Config, Router, dense_attention, sparse_attention
 
 
-class SSATest(unittest.TestCase):
+class IRATest(unittest.TestCase):
     def setUp(self):
         torch.manual_seed(12)
         self.q=torch.randn(2,4,63,8)

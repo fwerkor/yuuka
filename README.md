@@ -25,6 +25,15 @@ HIP backend. Other architectures, unsupported tensor types, and non-Qwen chat
 templates are rejected explicitly rather than approximated. See
 [`docs/README.md`](docs/README.md) for full status and limitations.
 
+## Experimental Indexed Retrieval Attention (IRA)
+
+IRA is an independently implemented, bounded indexed retrieval attention
+method for Qwen3.6-35B-A3B on HIP. It uses a causal KV block index and
+exact softmax over retrieved tokens. It is opt-in for single-request
+`run` and `bench` with `--ira-books`; the normal dense path is unchanged.
+See [IRA research and reproduction notes](bench/sparse-attention/learned/README.md)
+for quality limitations, codebook preparation, and measured performance.
+
 ## Quick start
 
 ### 1. Build

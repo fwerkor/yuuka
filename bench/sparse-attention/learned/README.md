@@ -1,6 +1,6 @@
-# Learned content-routed sparse attention
+# Indexed Retrieval Attention (IRA)
 
-This independent research implementation follows the public properties of
+IRA (Indexed Retrieval Attention) is an independent research implementation inspired by the public properties of
 [Subquadratic Sparse Attention](https://subq.ai/introducing-subq-savant):
 content-dependent selection whose cost is subquadratic, then exact softmax over
 selected tokens, with learned routing and model adaptation. SubQ has not
@@ -8,6 +8,8 @@ published the proprietary selector, so this is not a reproduction of it.
 See also the independent [content-routed SSA research](https://github.com/jonsmirl/ssa).
 
 ## Implementation
+
+The initial learned-router pilot and later fixed-budget GPU IVF implementation are research variants of IRA. Historical checkpoint paths retain their original names so existing experiment artifacts remain accessible. New checkpoints use `ira-adapters.pt`; the diagnostic loader accepts both the old and new sidecar format identifiers.
 
 Each GQA KV head has a learned projection assigning causal key-block summaries
 to a bucket; each query head probes a bounded number of buckets. A sorted
@@ -18,10 +20,11 @@ budget is constant for a fixed configuration. The selector plus sparse
 attention reference has O(n log n) prefill work (fixed head dimension and
 budgets). A streaming hash index could remove sorting and binary searches, but
 is not implemented. The eager Transformers pilot can still construct a dense
-causal mask, and the router teacher loss computes dense scores; neither the
-whole training loop nor the existing Yuuka HIP runtime is subquadratic yet.
+causal mask, and the router teacher loss computes dense scores; the
+whole training loop is not subquadratic. The original learned-router pilot
+was not integrated into HIP; the later IRA IVF runtime is described below.
 
-`ssa.py` implements the PyTorch router, teacher loss, and differentiable sparse
+`ira.py` implements the PyTorch router, teacher loss, and differentiable sparse
 attention. `train_qwen.py` freezes the base weights, trains routers with the
 dense teacher, and then learns rank-8 Q/K/V/O LoRA adapters under sparse
 attention with next-token and teacher-logit loss. It supports unpadded single
@@ -54,7 +57,7 @@ router-only training; this is a feasibility result rather than a quality gate.
 Checkpoint on unist3: `~/cyh/yuuka-ssa-train/pilot-v1/ssa-adapters.pt`.
 
 ```sh
-python -m unittest -v test_ssa test_trace
+python -m unittest -v test_ira test_trace
 python train_qwen.py --model /path/to/Qwen3.5-0.8B --out pilot \
   --seq 512 --router-steps 32 --adapt-steps 32 --eval-lengths 512 1024 2048
 ```
@@ -228,7 +231,7 @@ pilot; do not interpret the comparison as equal-compute. Checkpoint:
 
 `bench/hip/sparse_attention_probe.hip` includes the original WMMA kernel
 with an opt-in selected 16-token logical tile list (four heads, 16 query rows
-per workgroup). `kernels/hip/attention/ssa_index.cuh` implements GPU KV summarization,
+per workgroup). `kernels/hip/attention/ira_index.cuh` implements GPU KV summarization,
 frozen code assignment, incremental chronological bucket append, bounded
 sampling/deduplication/rerank and causal list generation. It uses fixed
 64-bucket, 2-table, 8-probe, 16-pool geometry and a 1024-token maximum.
@@ -283,7 +286,7 @@ This is not yet an end-user CLI mode.
 On aia1, Qwen3.6-35B-A3B UD-IQ2_XXS, F16 KV, 512-token chunks, one WikiText
 test document stream, using codebooks calibrated on separate source code:
 
-| Context | Dense tok/s | SSA tok/s | Speedup | KL dense to SSA | Dense CE | SSA CE | Top-1 agreement |
+| Context | Dense tok/s | IRA tok/s | Speedup | KL dense to IRA | Dense CE | IRA CE | Top-1 agreement |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 8192 | 1269.263 | 1529.609 | 1.2051 | .030878 | 2.235412 | 2.196572 | .937500 |
 | 32768 | 704.448 | 1412.091 | 2.0045 | .077216 | 1.369229 | 1.416089 | .890625 |
@@ -300,11 +303,11 @@ was changed.
 
 ```sh
 python bench/sparse-attention/learned/export_books.py --train /path/packed-train --out /path/books
-go test -c -tags hip -o /tmp/gpu-ssa.test ./engine/gpu
+go test -c -tags hip -o /tmp/gpu-ira.test ./engine/gpu
 YUUKA_TRACE_MODEL=/path/model.gguf YUUKA_TRACE_PROMPT=/path/holdout.txt \
-YUUKA_SSA_BOOKS=/path/books YUUKA_TRACE_TOKENS=32768 \
-LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}" /tmp/gpu-ssa.test \
-  -test.v -test.run '^TestGPURealSSAPrefill$' -test.timeout=30m
+YUUKA_IRA_BOOKS=/path/books YUUKA_TRACE_TOKENS=32768 \
+LD_LIBRARY_PATH="$PWD/build:${LD_LIBRARY_PATH:-}" /tmp/gpu-ira.test \
+  -test.v -test.run '^TestGPURealIRAPrefill$' -test.timeout=30m
 ```
 
 On unist2, all 26 official BF16 shards were downloaded at pinned revision
@@ -353,7 +356,7 @@ verified on aia1.
 
 ```sh
 python bench/sparse-attention/learned/export_adapter.py \
-  --checkpoint /path/ssa-adapters.pt --config /path/config.json --out /path/export
+  --checkpoint /path/ira-adapters.pt --config /path/config.json --out /path/export
 ```
 
 The runtime diagnostic now supports unaligned chunks and native decode.
@@ -371,7 +374,7 @@ and shares only until the next absolute tile boundary.
 Real Qwen3.6 IQ2_XXS/F16 KV on aia1, same WikiText stream and forced 64
 continuation tokens, original trace-calibrated codebooks, no adapters:
 
-| Decode implementation | Prefix | Dense tok/s | SSA tok/s | SSA / dense | Decode KL |
+| Decode implementation | Prefix | Dense tok/s | IRA tok/s | IRA / dense | Decode KL |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Single-row WMMA | 8197 | 59.792 | 35.289 | .5902 | .016007 |
 | Split-key Flash | 8197 | 59.350 | 47.102 | .7936 | .016122 |
@@ -383,8 +386,8 @@ wall-clock runs, not statistically repeated measurements.
 
 The trained BF16 checkpoint was also tested on the same quantized base
 at 32768 tokens with per-token retrieval (split-key, before tile reuse):
-707.026 dense vs 1366.844 SSA+adapter tok/s (1.9332x); 44.891 dense vs
-33.527 SSA+adapter decode tok/s. Prefill KL .088234, CE
+707.026 dense vs 1366.844 IRA+adapter tok/s (1.9332x); 44.891 dense vs
+33.527 IRA+adapter decode tok/s. Prefill KL .088234, CE
 1.369229/1.414556, top-1 .875; forced decode KL .150072, top-1 .84375.
 The previous trace-calibrated codebook baseline had KL .077216, but
 both codebook calibration and adapters changed, so this does not isolate
@@ -392,10 +395,10 @@ the effect of LoRA. A same-codebook ablation is necessary, including
 decode behavior with tile reuse. These experiments do not yet establish
 quality recovery on the IQ2_XXS model.
 
-Set `YUUKA_SSA_DECODE_TOKENS=64` for the forced continuation test,
-`YUUKA_SSA_ADAPTER=/path/export` to load both trained codebooks and LoRA,
-or set only `YUUKA_SSA_BOOKS=/path/export` to evaluate the same codebooks
-without adapters. `YUUKA_SSA_NO_REUSE=1` selects the per-token retrieval
+Set `YUUKA_IRA_DECODE_TOKENS=64` for the forced continuation test,
+`YUUKA_IRA_ADAPTER=/path/export` to load both trained codebooks and LoRA,
+or set only `YUUKA_IRA_BOOKS=/path/export` to evaluate the same codebooks
+without adapters. `YUUKA_IRA_NO_REUSE=1` selects the per-token retrieval
 control. Tests remain opt-in and production dispatch is unchanged.
 
 ## Budget and candidate-pool sweep
@@ -413,7 +416,7 @@ Same quantized Qwen3.6 IQ2_XXS model on aia1, WikiText stream, BF16
 codebooks exported from pilot v2, 512-token prefill chunks and 64 forced
 continuation tokens, shared decode tile selection, no adapters:
 
-| Context | Budget | Selector | Dense pp tok/s | SSA pp tok/s | Dense tg tok/s | SSA tg tok/s | Prefill KL | Decode KL |
+| Context | Budget | Selector | Dense pp tok/s | IRA pp tok/s | Dense tg tok/s | IRA tg tok/s | Prefill KL | Decode KL |
 | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
 | 32768 | 1024 | narrow | 702.150 | 1422.709 | 43.561 | 56.962 | .078112 | .165321 |
 | 32768 | 1024 | wide | 704.645 | 1404.109 | 45.279 | 57.648 | .055713 | .176393 |
@@ -440,9 +443,9 @@ increases decode KL to .175100 and reduces throughput from 56.962 to
 .078112, although CE improves slightly (1.414556 vs 1.432886). These
 results do not justify deploying the adapter by default.
 
-Set `YUUKA_SSA_BUDGET=2048` or `4096` and `YUUKA_SSA_WIDE=1` to
+Set `YUUKA_IRA_BUDGET=2048` or `4096` and `YUUKA_IRA_WIDE=1` to
 reproduce the larger-budget comparisons. The normal inference path is
-unchanged. The new opt-in `TestGPURealSSARetrieval` uses three distinct
+unchanged. The new opt-in `TestGPURealIRARetrieval` uses three distinct
 six-digit values inserted at 10%, 50%, and 90% depth in independent
 offsets of the held-out text stream. It applies the Qwen chat template,
 uses greedy decode, scores exact stripped answers separately for each
@@ -459,7 +462,7 @@ is claimed yet.
 The longer 2048-token wide-selector run completed with BF16-calibrated
 books, no LoRA, the same IQ2_XXS GGUF and WikiText document stream:
 
-| Context | Dense pp tok/s | SSA pp tok/s | Dense tg tok/s | SSA tg tok/s | Prefill KL | Decode KL |
+| Context | Dense pp tok/s | IRA pp tok/s | Dense tg tok/s | IRA tg tok/s | Prefill KL | Decode KL |
 | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | 32768 | 701.859 | 1332.364 | 44.075 | 58.797 | .017859 | .056625 |
 | 65536 | 441.459 | 1333.085 | 35.177 | 57.872 | .068547 | .228485 |
@@ -491,25 +494,25 @@ is used only to evaluate the selected block lists.
 | WikiText | 1024 | .73679 | .74651 | .60649 | .61675 |
 | WikiText | 2048 | .79230 | .80117 | .68592 | .69369 |
 
-`YUUKA_SSA_BALANCED=1` enables the corresponding HIP implementation.
+`YUUKA_IRA_BALANCED=1` enables the corresponding HIP implementation.
 It uses the same bounded candidate count and exact-token budget, stable
 FP32 max-subtracted normalization, and explicitly masked duplicates and
 ineligible postings. This is an optional approximation to per-head
 attention mass, not the dense teacher. The independent CPU selection
-probe `bench/hip/ssa_balance_probe.hip` uses double-precision scoring,
+probe `bench/hip/ira_balance_probe.hip` uses double-precision scoring,
 random deterministic inputs, empty buckets and future postings; all 12
 position/budget combinations (0,127,8197,32768 crossed with
 1024/2048/4096) matched exactly on all four groups on gfx1151.
 
 ```sh
 hipcc -O3 -std=c++17 --offload-arch=gfx1151 \
-  -Ibackend/hip/bridge -Ikernels/hip bench/hip/ssa_balance_probe.hip \
-  -o /tmp/ssa_balance_probe
-/tmp/ssa_balance_probe
+  -Ibackend/hip/bridge -Ikernels/hip bench/hip/ira_balance_probe.hip \
+  -o /tmp/ira_balance_probe
+/tmp/ira_balance_probe
 ```
 
-The diagnostic now also allows `YUUKA_SSA_DECODE_BUDGET=4096` independent
-of the prefill budget and `YUUKA_SSA_REFRESH=1/2/4/8/16` (default 16).
+The diagnostic now also allows `YUUKA_IRA_DECODE_BUDGET=4096` independent
+of the prefill budget and `YUUKA_IRA_REFRESH=1/2/4/8/16` (default 16).
 The buffer capacity covers the maximum of the two budgets; selection
 reuse is confined to one absolute refresh interval and never crosses a
 16-token tile boundary. Prefill and reset invalidate reuse. This makes
@@ -543,7 +546,7 @@ mean attention mass over the available 1024/2048/4096 choices selected
 Full-model equal-sum ablations (32K, max-dot wide, same books, both prefill
 and decode layer overrides):
 
-| Allocation | Dense pp tok/s | SSA pp tok/s | SSA tg tok/s | Prefill KL | Decode KL |
+| Allocation | Dense pp tok/s | IRA pp tok/s | IRA tg tok/s | Prefill KL | Decode KL |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Uniform | 701.859 | 1332.364 | 58.797 | .017859 | .056625 |
 | Early-heavy | 839.676 | 1338.806 | 55.433 | .020840 | .064628 |
@@ -556,16 +559,16 @@ dense timings fluctuate substantially, so do not overinterpret their
 ratios. These results do not rule out other model-loss-sensitive
 allocations.
 
-The HIP single-request `Runtime.EnableSSA(SSAOptions{...})` now allows
+The HIP single-request `Runtime.EnableIRA(IRAOptions{...})` now allows
 explicit opt-in with separately configurable prefill/decode layer maps.
 It validates compatible geometry and finite FP32 books, copies the
 caller-owned maps, allocates per-layer state transactionally, and builds
 both refresh and reuse plans. It rejects changing the prefill chunk
 after activation. The caller must supply codebooks from a compatible
 model; file validation does not identify the training source or prove
-quality. CLI `run` and `bench` expose `--ssa-books`,
-`--ssa-prefill-budget`, `--ssa-decode-budget`, `--ssa-refresh`,
-`--ssa-wide`, and `--ssa-balanced`. Explicit SSA CLI mode defaults
+quality. CLI `run` and `bench` expose `--ira-books`,
+`--ira-prefill-budget`, `--ira-decode-budget`, `--ira-refresh`,
+`--ira-wide`, and `--ira-balanced`. Explicit IRA CLI mode defaults
 to 2048 wide, max-dot, refresh16, unlike the research diagnostic defaults.
 F16 KV, a 32-aligned capacity and non-speculative generation are required.
 No normal dense dispatch changes. The single-request API still does not
@@ -576,15 +579,15 @@ regressions passed. The optional partial-codebook activation rollback
 test is included in the new repeated A/B job.
 
 ```sh
-go build -tags hip -o /tmp/yuuka-ssa ./cmd/yuuka
-/tmp/yuuka-ssa run --backend hip --ctx 32768 --model /path/model.gguf \
-  --ssa-books /path/books --ssa-prefill-budget 2048 \
-  --ssa-decode-budget 4096 --prompt 'The capital of France is'
+go build -tags hip -o /tmp/yuuka-ira ./cmd/yuuka
+/tmp/yuuka-ira run --backend hip --ctx 32768 --model /path/model.gguf \
+  --ira-books /path/books --ira-prefill-budget 2048 \
+  --ira-decode-budget 4096 --prompt 'The capital of France is'
 ```
 
-The research test environment accepts `YUUKA_SSA_LAYER_BUDGETS` and
-`YUUKA_SSA_LAYER_DECODE_BUDGETS`, comma-separated zero-based layer:budget
-pairs. `YUUKA_SSA_VALIDATE_FAILURE=1` attempts activation with a partial
+The research test environment accepts `YUUKA_IRA_LAYER_BUDGETS` and
+`YUUKA_IRA_LAYER_DECODE_BUDGETS`, comma-separated zero-based layer:budget
+pairs. `YUUKA_IRA_VALIDATE_FAILURE=1` attempts activation with a partial
 book directory before enabling the valid books.
 
 ## Independent llama.cpp same-token reference
@@ -602,7 +605,7 @@ at every 512-token boundary, 64 forced continuation tokens, all 41
 model layers GPU-offloaded. Reference Flash Attention enabled. Model
 loading and context setup excluded from timing; logits copy included.
 
-| Context | llama pp tok/s | llama tg tok/s | llama pp CE | SSA pp tok/s (prior run) | SSA tg tok/s (prior run) |
+| Context | llama pp tok/s | llama tg tok/s | llama pp CE | IRA pp tok/s (prior run) | IRA tg tok/s (prior run) |
 | ---: | ---: | ---: | ---: | ---: | ---: |
 | 8192 | 1310.749 | 52.973 | 2.153086 | not yet matched | not yet matched |
 | 32768 | 922.660 | 53.323 | 1.342242 | 1332.364 | 58.797 |
@@ -610,7 +613,7 @@ loading and context setup excluded from timing; logits copy included.
 
 The first reference results give approximately 1.44x/2.03x prefill
 and 1.10x/1.26x decode at 32K/64K against the prior 2048-wide max-dot
-SSA runs, but different measurement rounds and approximate attention
+IRA runs, but different measurement rounds and approximate attention
 mean this is not a repeated quality-matched performance result.
 Llama and Yuuka also differ in their dense numerical behavior.
 Matched serial repeat runs are separate ongoing experiments.
@@ -618,14 +621,14 @@ Matched serial repeat runs are separate ongoing experiments.
 ```sh
 # Export IDs without GPU execution.
 YUUKA_TRACE_MODEL=/path/model.gguf YUUKA_TRACE_PROMPT=/path/text.txt \
-YUUKA_SSA_IDS=/tmp/tokens.i32 go test -tags hip ./engine/gpu \
-  -run '^TestSSAExportReferenceTokens$' -v
+YUUKA_IRA_IDS=/tmp/tokens.i32 go test -tags hip ./engine/gpu \
+  -run '^TestIRAExportReferenceTokens$' -v
 # Use the pinned llama.cpp source and its HIP build.
 REF=/path/to/llama.cpp
 LIB=$REF/build/bin
 g++ -O3 -std=c++17 -I"$REF/include" -I"$REF/ggml/include" \
-  bench/hip/ssa_llama_reference.cpp -L"$LIB" -Wl,-rpath,"$LIB" \
-  -lllama -o /tmp/ssa_llama_reference
-LD_LIBRARY_PATH="$LIB:${LD_LIBRARY_PATH:-}" /tmp/ssa_llama_reference \
+  bench/hip/ira_llama_reference.cpp -L"$LIB" -Wl,-rpath,"$LIB" \
+  -lllama -o /tmp/ira_llama_reference
+LD_LIBRARY_PATH="$LIB:${LD_LIBRARY_PATH:-}" /tmp/ira_llama_reference \
   /path/model.gguf /tmp/tokens.i32 64 8192 32768 65536 32768
 ```

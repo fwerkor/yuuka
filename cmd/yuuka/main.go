@@ -242,7 +242,7 @@ func runGenerate(args []string) error {
 	contextSize := fs.Int("ctx", 4096, "context capacity")
 	backend := fs.String("backend", "cpu", "execution backend: cpu or hip")
 	chunkSize := fs.Int("chunk-size", defaultChunkSize, "HIP prompt chunk size override (automatic for eligible F16 KV prompts)")
-	ssa := registerSSAFlags(fs)
+	ira := registerIRAFlags(fs)
 	maxTokens := fs.Int("max-tokens", 128, "maximum generated tokens")
 	temperature := fs.Float64("temperature", 0, "sampling temperature (0 = greedy)")
 	topK := fs.Int("top-k", 40, "top-k sampling cutoff")
@@ -261,7 +261,7 @@ func runGenerate(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := ssa.validate(*backend, kvFormat, *speculative); err != nil {
+	if err := ira.validate(*backend, kvFormat, *speculative); err != nil {
 		return err
 	}
 	l, err := load(*modelPath)
@@ -293,8 +293,8 @@ func runGenerate(args []string) error {
 	if err != nil {
 		return err
 	}
-	if ssa.books != "" && *contextSize%32 != 0 {
-		return fmt.Errorf("SSA --ctx must be a multiple of 32")
+	if ira.books != "" && *contextSize%32 != 0 {
+		return fmt.Errorf("IRA --ctx must be a multiple of 32")
 	}
 	if *contextSize > l.contextLength() {
 		return fmt.Errorf("--ctx %d exceeds model context %d", *contextSize, l.contextLength())
@@ -309,8 +309,8 @@ func runGenerate(args []string) error {
 		return err
 	}
 	chunk := prefillChunkOption(fs, *chunkSize, len(ids))
-	if ssa.books != "" {
-		chunk.ssa = ssa
+	if ira.books != "" {
+		chunk.ira = ira
 	}
 
 	runner, err := buildEngine(l, *contextSize, sampler, *backend, chunk, kvFormat)
@@ -360,7 +360,7 @@ func runBench(args []string) error {
 	contextSize := fs.Int("ctx", 0, "context capacity (default: prompt + decode + 64)")
 	backend := fs.String("backend", "cpu", "execution backend: cpu or hip")
 	chunkSize := fs.Int("chunk-size", defaultChunkSize, "HIP prompt chunk size override (automatic for eligible F16 KV prompts)")
-	ssa := registerSSAFlags(fs)
+	ira := registerIRAFlags(fs)
 	warmup := fs.Int("warmup", 1, "warmup repetitions")
 	reps := fs.Int("reps", 3, "measured repetitions")
 	hash := fs.Bool("hash", false, "print the model SHA-256")
@@ -377,7 +377,7 @@ func runBench(args []string) error {
 	if err != nil {
 		return err
 	}
-	if err := ssa.validate(*backend, kvFormat, *speculative); err != nil {
+	if err := ira.validate(*backend, kvFormat, *speculative); err != nil {
 		return err
 	}
 	if *promptTokens <= 0 || *decodeTokens <= 0 {
@@ -401,9 +401,9 @@ func runBench(args []string) error {
 	if capacity == 0 {
 		capacity = *promptTokens + *decodeTokens + 64
 	}
-	if ssa.books != "" && capacity%32 != 0 {
+	if ira.books != "" && capacity%32 != 0 {
 		if *contextSize != 0 {
-			return fmt.Errorf("SSA --ctx must be a multiple of 32")
+			return fmt.Errorf("IRA --ctx must be a multiple of 32")
 		}
 		capacity = (capacity + 31) / 32 * 32
 	}
@@ -415,8 +415,8 @@ func runBench(args []string) error {
 		return err
 	}
 	chunk := prefillChunkOption(fs, *chunkSize, len(ids))
-	if ssa.books != "" {
-		chunk.ssa = ssa
+	if ira.books != "" {
+		chunk.ira = ira
 	}
 
 	runner, err := buildEngine(l, capacity, sampler, *backend, chunk, kvFormat)
@@ -462,12 +462,12 @@ func runBench(args []string) error {
 		}
 		fmt.Printf("sha256: %s\n", sum)
 	}
-	if ssa.books != "" {
-		tg := ssa.tg
+	if ira.books != "" {
+		tg := ira.tg
 		if tg == 0 {
-			tg = ssa.pp
+			tg = ira.pp
 		}
-		fmt.Printf("experimental_ssa: prefill_budget=%d decode_budget=%d refresh=%d wide=%t balanced=%t\n", ssa.pp, tg, ssa.refresh, ssa.wide, ssa.balanced)
+		fmt.Printf("experimental_ira: prefill_budget=%d decode_budget=%d refresh=%d wide=%t balanced=%t\n", ira.pp, tg, ira.refresh, ira.wide, ira.balanced)
 	}
 	fmt.Printf("prompt_tokens: %d  decode_tokens: %d  reps: %d  warmup: %d  context: %d\n",
 		*promptTokens, *decodeTokens, *reps, *warmup, capacity)
@@ -511,39 +511,39 @@ func percentile(values []float64, p float64) float64 {
 
 const defaultChunkSize = 512
 
-// SSA is opt-in on the single-request CLI; the default backend remains dense.
-type ssaCLIOptions struct {
+// IRA is opt-in on the single-request CLI; the default backend remains dense.
+type iraCLIOptions struct {
 	books           string
 	pp, tg, refresh int
 	wide, balanced  bool
 }
 
-func registerSSAFlags(fs *flag.FlagSet) *ssaCLIOptions {
-	opts := &ssaCLIOptions{}
-	fs.StringVar(&opts.books, "ssa-books", "", "experimental Qwen3.6 HIP SSA codebook directory")
-	fs.IntVar(&opts.pp, "ssa-prefill-budget", 2048, "SSA exact prefill token budget: 1024, 2048, 4096")
-	fs.IntVar(&opts.tg, "ssa-decode-budget", 0, "SSA exact decode budget (0 inherits prefill)")
-	fs.IntVar(&opts.refresh, "ssa-refresh", 16, "SSA decode retrieval refresh: 1, 2, 4, 8, 16")
-	fs.BoolVar(&opts.wide, "ssa-wide", true, "SSA wider bounded candidate pool")
-	fs.BoolVar(&opts.balanced, "ssa-balanced", false, "experimental per-head mixture scoring")
+func registerIRAFlags(fs *flag.FlagSet) *iraCLIOptions {
+	opts := &iraCLIOptions{}
+	fs.StringVar(&opts.books, "ira-books", "", "experimental Qwen3.6 HIP IRA codebook directory")
+	fs.IntVar(&opts.pp, "ira-prefill-budget", 2048, "IRA exact prefill token budget: 1024, 2048, 4096")
+	fs.IntVar(&opts.tg, "ira-decode-budget", 0, "IRA exact decode budget (0 inherits prefill)")
+	fs.IntVar(&opts.refresh, "ira-refresh", 16, "IRA decode retrieval refresh: 1, 2, 4, 8, 16")
+	fs.BoolVar(&opts.wide, "ira-wide", true, "IRA wider bounded candidate pool")
+	fs.BoolVar(&opts.balanced, "ira-balanced", false, "experimental per-head mixture scoring")
 	return opts
 }
-func (s *ssaCLIOptions) validate(backend string, format qwen35.KVFormat, spec bool) error {
+func (s *iraCLIOptions) validate(backend string, format qwen35.KVFormat, spec bool) error {
 	if s.books == "" {
 		return nil
 	}
 	if backend != "hip" || format != qwen35.KVF16 || spec {
-		return fmt.Errorf("SSA requires --backend hip --kv-type f16 without speculative decoding")
+		return fmt.Errorf("IRA requires --backend hip --kv-type f16 without speculative decoding")
 	}
 	valid := func(n int) bool { return n == 1024 || n == 2048 || n == 4096 }
 	if !valid(s.pp) || (s.tg != 0 && !valid(s.tg)) || s.refresh < 1 || s.refresh > 16 || 16%s.refresh != 0 {
-		return fmt.Errorf("invalid SSA budget or refresh")
+		return fmt.Errorf("invalid IRA budget or refresh")
 	}
 	return nil
 }
 
 type chunkSizeOption struct {
-	ssa          *ssaCLIOptions
+	ira          *iraCLIOptions
 	rows         int
 	promptTokens int
 	explicit     bool

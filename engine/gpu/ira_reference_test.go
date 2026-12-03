@@ -11,8 +11,8 @@ import (
 	"github.com/yuuka-ai/yuuka/tokenizer"
 )
 
-func TestSSAExportReferenceTokens(t *testing.T) {
-	path, prompt, out := os.Getenv("YUUKA_TRACE_MODEL"), os.Getenv("YUUKA_TRACE_PROMPT"), os.Getenv("YUUKA_SSA_IDS")
+func TestIRAExportReferenceTokens(t *testing.T) {
+	path, prompt, out := os.Getenv("YUUKA_TRACE_MODEL"), os.Getenv("YUUKA_TRACE_PROMPT"), os.Getenv("YUUKA_IRA_IDS")
 	if path == "" || prompt == "" || out == "" {
 		t.Skip("set model, prompt and token output")
 	}

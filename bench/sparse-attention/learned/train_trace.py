@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from torch.nn import functional as F
-from ssa import Config, Router
+from ira import Config, Router
 
 
 def load(path):

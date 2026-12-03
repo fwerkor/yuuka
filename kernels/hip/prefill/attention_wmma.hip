@@ -1,7 +1,7 @@
 #include "../common.cuh"
 #include "../kv.cuh"
 #include "../yuuka_kernels.h"
-#include "../attention/ssa_index.cuh"
+#include "../attention/ira_index.cuh"
 
 #include <rocwmma/rocwmma.hpp>
 
@@ -611,13 +611,13 @@ hipError_t launch_attention_prefill_sparse_wmma_f32(
 
 // Experimental causal prefill/decode. All buffers belong to the same session
 // and layer. At position zero, reset the posting sizes before appending.
-hipError_t launch_attention_prefill_ssa_f32(
+hipError_t launch_attention_prefill_ira_f32(
     float *out, const float *q, const void *k_pool, const void *v_pool,
     const int32_t *block_table, int page, int capacity, int rows, int position,
     float scale, const float *unit, const float *raw, float *means,
     int32_t *codes, int32_t *posts, int32_t *sizes, int32_t *selection,
     int32_t *counts, float *decode_partial, bool reuse, int budget, bool wide, bool balanced, hipStream_t stream) {
-    using namespace ssa_probe;
+    using namespace ira_probe;
     constexpr int heads=16, kv_heads=2;
     if (position<0 || rows<=0 || (budget!=1024 && budget!=2048 && budget!=4096) ||
         capacity%Block || position>capacity-rows ||
@@ -655,7 +655,7 @@ hipError_t launch_attention_prefill_ssa_f32(
                 blocks,heads,kv_heads,rows,position,selection,counts,budget/Block);
         status=hipGetLastError();if(status!=hipSuccess)return status;
     }
-    if(rows==1)return launch_ssa_decode_f32(out,q,k_pool,v_pool,block_table,page,
+    if(rows==1)return launch_ira_decode_f32(out,q,k_pool,v_pool,block_table,page,
         position,scale,selection,counts,decode_partial,budget/Tile,stream);
     return launch_attention_prefill_sparse_wmma_f32(out,q,k_pool,v_pool,block_table,page,
         kv_heads,heads,rows,position,scale,selection,budget/Tile,counts,stream);

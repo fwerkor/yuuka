@@ -49,9 +49,9 @@ class IVFPilot(Pilot):
             if not isinstance(attn,self.attn_type):continue
             device=attn.q_proj.weight.device
             h,kv=attn.config.num_attention_heads,attn.config.num_key_value_heads
-            attn.ssa_router=TileIVF(h,kv,attn.head_dim,cfg).to(device)
-            self.routers.append(attn.ssa_router)
-            self.samples[id(attn.ssa_router)]=[]
+            attn.ira_router=TileIVF(h,kv,attn.head_dim,cfg).to(device)
+            self.routers.append(attn.ira_router)
+            self.samples[id(attn.ira_router)]=[]
             for name in ('q_proj','k_proj','v_proj','o_proj'):
                 adapter=LoRA(getattr(attn,name))
                 setattr(attn,name,adapter);self.adapters.append(adapter)
@@ -66,7 +66,7 @@ class IVFPilot(Pilot):
         if q.size(-2)!=k.size(-2) or q.size(0)!=1 or dropout:
             raise ValueError('only unpadded single-document prefill is supported')
         self.calls+=1
-        r=module.ssa_router
+        r=module.ira_router
         if self.mode=='calibrate':
             self.samples[id(r)].append(summaries(k.detach(),r.cfg.block)[0].cpu())
         if self.mode=='sparse':
@@ -110,7 +110,7 @@ def save(pilot,out,cfg,base,seed):
     state={'config':vars(cfg),'base':base,'router':[r.state_dict() for r in pilot.routers],
            'lora':[{'a':a.a.detach().cpu(),'b':a.b.detach().cpu(),'scale':a.scale} for a in pilot.adapters],
            'seed':seed}
-    tmp=out/'ssa-adapters.pt.tmp';torch.save(state,tmp);tmp.replace(out/'ssa-adapters.pt')
+    tmp=out/'ira-adapters.pt.tmp';torch.save(state,tmp);tmp.replace(out/'ira-adapters.pt')
 
 
 def main():
@@ -180,7 +180,7 @@ def main():
         if (step+1)%16==0:save(model,a.out,cfg,a.model,a.seed)
     log('adapted',metrics=model.evaluate(eval_ids,True,a.stride))
     save(model,a.out,cfg,a.model,a.seed)
-    log('saved',path=str(a.out/'ssa-adapters.pt'))
+    log('saved',path=str(a.out/'ira-adapters.pt'))
 
 
 if __name__=='__main__':main()

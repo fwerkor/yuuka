@@ -120,8 +120,8 @@ func (r *Runtime) SetPrefillChunk(rows int) error {
 	if rows > r.capacity {
 		rows = r.capacity
 	}
-	if r.session.ssaPrefill != nil && rows != r.prefillRows {
-		return fmt.Errorf("SSA prefill chunk is fixed after enablement")
+	if r.session.iraPrefill != nil && rows != r.prefillRows {
+		return fmt.Errorf("IRA prefill chunk is fixed after enablement")
 	}
 	if err := r.model.SetPrefillChunk(rows); err != nil {
 		return err

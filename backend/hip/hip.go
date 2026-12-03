@@ -2132,10 +2132,10 @@ func (p *Plan) addAttentionPrefillPaged(q *Buffer, qOff uint64, kPool, vPool, ou
 		kvHeads, heads, headDim, kvDim, rows, capacity, blockSize, scale, dtype, 0, dense, false)
 }
 
-// AddAttentionPrefillSSA appends the experimental Qwen3.6 route.
-func (p *Plan) AddAttentionPrefillSSA(q, k, v, out, table *Buffer, scratch [9]*Buffer, rows, capacity, page int, scale float32, reuse bool, budget int, wide, balanced bool) error {
+// AddAttentionPrefillIRA appends the experimental Qwen3.6 route.
+func (p *Plan) AddAttentionPrefillIRA(q, k, v, out, table *Buffer, scratch [9]*Buffer, rows, capacity, page int, scale float32, reuse bool, budget int, wide, balanced bool) error {
 	if rows <= 0 || capacity < rows || capacity%32 != 0 || capacity > 262144 || page <= 0 {
-		return errors.New("hip: invalid SSA prefill geometry")
+		return errors.New("hip: invalid IRA prefill geometry")
 	}
 	if err := p.check(q, k, v, out, table); err != nil {
 		return err
@@ -2143,27 +2143,27 @@ func (p *Plan) AddAttentionPrefillSSA(q, k, v, out, table *Buffer, scratch [9]*B
 	if err := p.check(scratch[:]...); err != nil {
 		return err
 	}
-	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION_PREFILL_PAGED, flags: C.YUUKA_OP_FLAG_PREFILL_SSA}
+	op := C.yuuka_op{code: C.YUUKA_OP_ATTENTION_PREFILL_PAGED, flags: C.YUUKA_OP_FLAG_PREFILL_IRA}
 	switch budget {
 	case 1024:
 	case 2048:
-		op.flags |= C.YUUKA_OP_FLAG_SSA_BUDGET_2048
+		op.flags |= C.YUUKA_OP_FLAG_IRA_BUDGET_2048
 	case 4096:
-		op.flags |= C.YUUKA_OP_FLAG_SSA_BUDGET_4096
+		op.flags |= C.YUUKA_OP_FLAG_IRA_BUDGET_4096
 	default:
-		return fmt.Errorf("invalid SSA token budget %d", budget)
+		return fmt.Errorf("invalid IRA token budget %d", budget)
 	}
 	if wide {
-		op.flags |= C.YUUKA_OP_FLAG_SSA_WIDE
+		op.flags |= C.YUUKA_OP_FLAG_IRA_WIDE
 	}
 	if balanced {
-		op.flags |= C.YUUKA_OP_FLAG_SSA_BALANCED
+		op.flags |= C.YUUKA_OP_FLAG_IRA_BALANCED
 	}
 	if reuse {
 		if rows != 1 {
-			return fmt.Errorf("SSA reuse requires a single row")
+			return fmt.Errorf("IRA reuse requires a single row")
 		}
-		op.flags |= C.YUUKA_OP_FLAG_SSA_REUSE
+		op.flags |= C.YUUKA_OP_FLAG_IRA_REUSE
 	}
 	op.buf[0] = q.ptr
 	op.buf[1] = k.ptr

@@ -1,6 +1,6 @@
 // Independent CPU/GPU selection parity for the head-balanced IVF selector.
 #include "../../kernels/hip/common.cuh"
-#include "../../kernels/hip/attention/ssa_index.cuh"
+#include "../../kernels/hip/attention/ira_index.cuh"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -54,7 +54,7 @@ void sample_uniform(std::vector<int>& out,const std::vector<int>& in,int limit) 
 }
 
 int main(){
-    using namespace ssa_probe;
+    using namespace ira_probe;
     constexpr int capacity=1025,heads=16,kv_heads=2,entries=kv_heads*Tables*Buckets;
     std::mt19937 rng(123);
     std::normal_distribution<float> normal(0,0.7f);

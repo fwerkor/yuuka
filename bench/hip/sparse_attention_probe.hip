@@ -124,7 +124,7 @@ void run(int length, int rows, int budget, int heads) {
     // The integrated probe uses an aligned 128-row append and fixed-size lists.
     // Synthetic random codebook directions isolate implementation cost.
     if (rows != 128 || heads != 16 || budget != 1024) return;
-    using namespace ssa_probe;
+    using namespace ira_probe;
     const int blocks=length/Block;
     if (position%Tile || length%Block) return;
     const int entries=kv_heads*Tables*Buckets;

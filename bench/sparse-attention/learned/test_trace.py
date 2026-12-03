@@ -2,7 +2,7 @@ import unittest
 import numpy as np
 import torch
 
-from ssa import Config, Router
+from ira import Config, Router
 from train_trace import distill
 from train_trace_numpy import objective, normalize
 from rerank_trace import candidates, evaluate

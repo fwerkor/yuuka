@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Reference experiment for bounded hierarchical KV-page selection (not SSA)."""
+"""Early hierarchical KV-page selection experiment, distinct from the IRA IVF runtime."""
 import argparse
 import heapq
 import json

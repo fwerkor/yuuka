@@ -5,7 +5,7 @@
 #include <hip/hip_fp16.h>
 #include <limits.h>
 
-namespace ssa_probe {
+namespace ira_probe {
 constexpr int HD=256, Block=32, Tile=16, Tables=2, Buckets=64;
 constexpr int Probes=8, Pool=16, Uniform=32, Exact=32, Local=4;
 constexpr int Threads=256, Waves=8, Padded=512;
@@ -258,4 +258,4 @@ __global__ void select(const float *q,const float *mean,const float *raw,
         counts[dest]=used;
     }
 }
-} // namespace ssa_probe
+} // namespace ira_probe

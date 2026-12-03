@@ -568,7 +568,7 @@ namespace yuuka {
 
 // Four-head groups share the selected list; use the normal split-key
 // reduction with a budget-bounded number of 128-key partitions.
-hipError_t launch_ssa_decode_f32(float *out,const float *q,
+hipError_t launch_ira_decode_f32(float *out,const float *q,
     const void *k,const void *v,const int32_t *page,int page_size,int position,
     float scale,const int32_t *selected,const int32_t *counts,float *partial,int stride,
     hipStream_t stream) {

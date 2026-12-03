@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Export Qwen3.6 SSA codebooks and FP32 rank-8 LoRA for the HIP pilot.
+"""Export Qwen3.6 IRA codebooks and FP32 rank-8 LoRA for the HIP pilot.
 
 Keep the base GGUF unchanged, allowing an A/B with the same quantized base.
 Qwen3.5 MoE Q projection stores query/gate per head; the GGUF attention
@@ -44,7 +44,7 @@ def export(checkpoint,config,out):
             write(f'{layer:03}-{name}-a.f32',a['a'],(8,n_in))
             # Pre-scale the second matrix; runtime computes (x A^T) B^T.
             write(f'{layer:03}-{name}-b.f32',a['b']*float(a['scale']),(n_out,8))
-    (out/'meta.json').write_text(json.dumps(dict(format='yuuka-ssa-adapter-v1',base=state['base'],
+    (out/'meta.json').write_text(json.dumps(dict(format='yuuka-ira-adapter-v1',base=state['base'],
         config=GEOMETRY,layers=layers,rank=8,files=files),indent=2))
 
 if __name__=='__main__':
