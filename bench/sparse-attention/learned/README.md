@@ -105,3 +105,70 @@ The 35B trained router checkpoints and logs are stored on aia1 under
 `~/yuuka-research/qwen36-router-numpy-v1/` and `qwen36-router-numpy-v1.jsonl`.
 The held-out reranking results are `~/yuuka-research/rerank-v1.jsonl`.
 Do not commit the raw traces or model weights.
+
+## Second pilot and causal IVF experiment (2026-12-03)
+
+Resumed the 0.8B pilot on unist3, seed 2027, mixed 512/1024/2048-token
+windows, 48 router and 96 adapter steps, LoRA LR 5e-5, KL weight .8.
+Evaluation uses two disjoint windows per length, stride 16, still code-only.
+Peak allocation 16.49 GiB. These are mean KL values across those windows:
+
+| Context | Resumed checkpoint | Router + adapter v2 |
+| ---: | ---: | ---: |
+| 1024 | .12841 | .12884 |
+| 2048 | .19050 | .18810 |
+| 4096 | .27915 | .25642 |
+
+At 4096, mean top-1 agreement rose from .84766 to .86914. The short-context
+results are nearly unchanged; 4K improves modestly, not to dense-model parity.
+Checkpoint: `~/cyh/yuuka-ssa-train/pilot-v2/ssa-adapters.pt` on unist3.
+
+### Frozen spherical codebooks, bounded candidate refinement
+
+`ivf_trace.py` fits two spherical k-means codebooks on the training trace only,
+assigns each held-out block to one bucket per table, and ranks only nonempty
+causal buckets. It samples a fixed number of historical postings, adds a
+bounded uniform grid, and reranks by the original-space Q/K centroid score.
+Unlike the older learned routing objective, this also fills the fixed budget
+on short prefixes whenever enough remote blocks exist.
+
+With 64 buckets per table, 16 probes per table, pool size 32, uniform grid 32,
+32-token blocks and 1024 total exact tokens, the independent Python-stdlib
+trace gives:
+
+| Context | Retained mass | Equal-count block oracle | Exhaustive centroid control | Mean remote candidates reranked |
+| ---: | ---: | ---: | ---: | ---: |
+| 2048 | .9828 | .9905 | .9828 | 58.65 |
+| 8192 | .9080 | .9403 | .9127 | 171.39 |
+| 32768 | .7320 | .7941 | .7604 | 436.48 |
+
+The codebooks were fitted on the Yuuka-source prompt, not the held-out
+Python-stdlib prompt. These are the same final sampled query rows as the
+previous experiments, averaged across ten layers and 16 heads. The candidate
+pool incurs extra centroid scoring; it is not equivalent to the previous
+~927-token router in cost. The flat centroid control scans the full history
+and is evaluation-only. At 32K, 8/16/32-token blocks retain .5954/.6763/.7320
+with otherwise identical budgets; finer blocks have a higher oracle but
+worse recall under this routing budget.
+
+```sh
+python -m unittest -v test_ivf
+OPENBLAS_NUM_THREADS=3 python ivf_trace.py --train packed-train \
+  --holdout packed-holdout --tables 1 2 --probes 4 8 16 --budget 1024 --pool 32
+```
+
+The original Python reference creates posting lists over a whole sequence;
+the new Go reference under `bench/sparse-attention/native` appends only
+eligible completed remote blocks and supports suffix rollback. With fixed
+codebook dimensions and budgets, append work is amortized constant and
+query work is bounded independently of the number of stored blocks.
+Space remains linear in the number of blocks. This does not guarantee
+constant retrieval quality as the prefix grows. Codebooks are fixed;
+a practical million-token model may need a larger or adaptive index.
+
+Native race/correctness tests passed on aia1. CPU microbenchmark on Ryzen
+AI Max+ 395, dimension 256, 2 tables, 64 buckets, 16 probes, pool 32:
+1024/4096/16384/65536 historical blocks took 199/360/258/257 us per query
+respectively. This is synthetic index timing, not a model speed benchmark.
+The scalar CPU path has high per-head overhead and is unsuitable for the
+production GPU-only prefill path without a batched/fused GPU implementation.
