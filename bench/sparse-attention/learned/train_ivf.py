@@ -23,7 +23,7 @@ from tile_ivf import TileConfig, TileIVF, summaries
 
 
 class IVFPilot(Pilot):
-    def __init__(self, model_path, cfg, gpu_gib=0, model=None, tokenizer=None):
+    def __init__(self, model_path, cfg, gpu_gib=0, model=None, tokenizer=None, rank=8, dtype=torch.bfloat16, projections=("q_proj","k_proj","v_proj","o_proj")):
         self.tokenizer=tokenizer or AutoTokenizer.from_pretrained(model_path,local_files_only=True)
         config=AutoConfig.from_pretrained(model_path,local_files_only=True) if model is None else model.config
         self.module,self.attn_type,cls={
@@ -31,7 +31,7 @@ class IVFPilot(Pilot):
             'qwen3_5_moe':(moe,moe.Qwen3_5MoeAttention,moe.Qwen3_5MoeForConditionalGeneration)
         }[config.model_type]
         if model is None:
-            kwargs=dict(local_files_only=True,dtype=torch.bfloat16,attn_implementation='eager')
+            kwargs=dict(local_files_only=True,dtype=dtype,attn_implementation='eager')
             if gpu_gib:
                 kwargs.update(device_map='balanced',max_memory={i:f'{gpu_gib}GiB' for i in range(torch.cuda.device_count())})
             model=cls.from_pretrained(model_path,**kwargs)
@@ -52,8 +52,8 @@ class IVFPilot(Pilot):
             attn.ira_router=TileIVF(h,kv,attn.head_dim,cfg).to(device)
             self.routers.append(attn.ira_router)
             self.samples[id(attn.ira_router)]=[]
-            for name in ('q_proj','k_proj','v_proj','o_proj'):
-                adapter=LoRA(getattr(attn,name))
+            for name in projections:
+                adapter=LoRA(getattr(attn,name),rank=rank)
                 setattr(attn,name,adapter);self.adapters.append(adapter)
         if not self.routers:raise RuntimeError('no full attention layers')
         self.text.config._attn_implementation='eager'

@@ -24,9 +24,14 @@ class TileConfig:
     uniform: int = 16
     share_heads: int = 4
     chunk_tiles: int = 8
+    dense_prefix: int = 0
+    streaming_backward: bool = False
 
     def __post_init__(self):
-        if min(vars(self).values()) <= 0 or self.block % self.tile or self.probes > self.buckets or self.exact_blocks <= self.local_blocks:
+        if (min(v for name,v in vars(self).items() if name not in ('dense_prefix','streaming_backward')) <= 0
+                or self.block % self.tile or self.probes > self.buckets
+                or self.exact_blocks <= self.local_blocks
+                or self.dense_prefix < 0 or self.dense_prefix % self.block):
             raise ValueError('invalid tile IVF configuration')
 
     @property
@@ -81,16 +86,16 @@ class TileIVF(nn.Module):
         self.unit.copy_(unit);self.raw.copy_(raw)
 
     @torch.no_grad()
-    def candidates(self,q,k):
+    def candidates(self,q,k,tile_begin=0):
         cfg=self.cfg
         b,h,n,d=q.shape
         if k.size(-2)!=n or k.size(1)!=self.kv_heads or h!=self.groups*cfg.share_heads:
             raise ValueError('reference requires full unpadded causal prefill')
         key=summaries(k,cfg.block);m=key.size(-2)
         key=key.repeat_interleave(self.groups_per_kv,dim=1)
-        query=q.float().reshape(b,self.groups,cfg.share_heads,n,d)[:,:,:,::cfg.tile].transpose(2,3)
+        query=q.float().reshape(b,self.groups,cfg.share_heads,n,d)[:,:,:,tile_begin*cfg.tile::cfg.tile].transpose(2,3)
         tiles=query.size(2)
-        current=torch.arange(tiles,device=q.device)*cfg.tile//cfg.block
+        current=torch.arange(tile_begin,tile_begin+tiles,device=q.device)*cfg.tile//cfg.block
         first=(current-cfg.local_blocks+1).clamp_min(0)
         blockids=torch.arange(m,device=q.device)
         bucket=torch.arange(cfg.buckets,device=q.device)
@@ -149,7 +154,18 @@ class TileIVF(nn.Module):
 
     def forward(self,q,k,v,scale=None):
         cfg=self.cfg;b,h,n,d=q.shape;g=self.groups
-        blocks=self.candidates(q,k)
+        prefix=min(n,cfg.dense_prefix)
+        dense=None
+        if prefix:
+            dense=F.scaled_dot_product_attention(q[:,:,:prefix],k[:,:,:prefix],v[:,:,:prefix],
+                    is_causal=True,enable_gqa=True,scale=scale)
+            if prefix==n:return dense
+        begin=prefix//cfg.tile
+        blocks=self.candidates(q,k,begin)
+        if cfg.streaming_backward or prefix:
+            from streaming_ivf import sparse_attention_streaming
+            tail=sparse_attention_streaming(q,k,v,blocks,scale,cfg,begin)
+            return torch.cat((dense,tail),dim=-2) if dense is not None else tail
         t=blocks.size(2);width=cfg.exact_blocks*cfg.block
         idx=blocks[...,None]*cfg.block+torch.arange(cfg.block,device=q.device)
         valid=(idx>=0)&(idx<n)

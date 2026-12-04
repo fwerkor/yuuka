@@ -632,3 +632,60 @@ g++ -O3 -std=c++17 -I"$REF/include" -I"$REF/ggml/include" \
 LD_LIBRARY_PATH="$LIB:${LD_LIBRARY_PATH:-}" /tmp/ira_llama_reference \
   /path/model.gguf /tmp/tokens.i32 64 8192 32768 65536 32768
 ```
+
+## Long-context quality adaptation (2026-12-04)
+
+The larger adaptation run uses `train_quality.py` and `streaming_ivf.py`.
+The training student matches the CUDA wide selector geometry: two tables,
+64 buckets, 16 probes, 32 postings per probe, 128 uniform candidates,
+64 exact blocks, shared four-head/16-token tiles, and a dense prefix
+of 16384 tokens. The full-rank base remains frozen; Q/K/V/O rank-32
+LoRA has 2,162,688 trainable parameters in Qwen3.5-0.8B. Sparse backward
+recomputes each bounded tile chunk and scatters FP32 gradients rather than
+retaining all gathered K/V activations. CPU forward/backward parity and
+hybrid causality tests passed.
+
+The data manifest pins Salesforce/wikitext, configuration
+wikitext-103-raw-v1, revision b08601e04326c79dfdd32d625aee71d232d685c3.
+Training text is the first 32 MiB (complete rows) of train-00000-of-00002;
+validation is the entire validation-00000-of-00001 shard. Serialize each
+text field followed by a newline. The resulting text hashes are
+5fe117750e23552a962968f2c255745eec9edafdb1b3c9577fe9fe70641b2325
+and a42356f6a8ff1d25daf25ec9db49e10a537c265581b61c74604bb63231dee719.
+The script also uses separate standard-library file lists for code and
+independent random seeds for synthetic retrieval training and validation.
+The training corpus has 7,674,846 text and 220,185 code tokens; validation
+has 261,285 text and 68,968 code tokens on Python 3.12.
+
+The frozen teacher uses the original dense weights. Logit supervision
+samples mostly sparse-tail positions, with dense-prefix retention
+positions and increased weight on synthetic answer tokens. Checkpoints
+store router/adapter/optimizer/RNG states and the corpus manifest.
+The synthetic answer metric is teacher-forced exact token agreement,
+not free-generation accuracy. The base 0.8B model itself answered none
+of the six baseline synthetic questions exactly, so this is not a
+sufficient standalone measure of long-context capability.
+
+Run on ise2 GPU 0 (RTX 3090, Torch 2.6.0+cu124, Transformers 5.13.0):
+pinned public Qwen3.5-0.8B revision
+2fc06364715b967f1860aea9cf38778875588b17, weight SHA256
+04b1c301231dd422b8860db31311ab2721511346a32cb1e079c4c4e5f1fe4696.
+The initial run uses BF16, seed 2041, 1000 planned steps, lengths
+20480/24576/32768, calibration 4x16384, learning rate 5e-5,
+192 sampled logit positions plus terminal/answer positions.
+Evaluation is scheduled every 100 steps. A separate 4-step 6144-token
+smoke run on GPU 1 verified real model backward and optimizer updates.
+
+| Held-out case | Dense CE | Unadapted IRA CE | KL | Sparse-tail KL |
+| --- | ---: | ---: | ---: | ---: |
+| 20480 text | 2.692966 | 2.749599 | .038078 | .050683 |
+| 20480 code | .978860 | 1.002814 | .036031 | .047958 |
+| 32768 text | 2.815582 | 2.883086 | .051240 | .068202 |
+| 32768 code | 1.185248 | 1.192931 | .028258 | .037612 |
+
+These are pre-adaptation measurements, not evidence of improved quality.
+Training and evaluation use an aligned dense-prefix policy and full
+sequence attention, not cached decode. The current experiment does not
+establish 35B, 128K, quantized, or free-generation quality. Exporting
+rank-32 adapted weights for vLLM and evaluating the identical checkpoint
+on long-context benchmarks remain necessary.
